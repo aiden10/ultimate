@@ -80,6 +80,14 @@ constexpr const char* kSymSituationKind =
     "_ZN3app8lua_bind33StatusModule__situation_kind_implEPNS_26BattleObjectModuleAccessorE";
 constexpr const char* kSymMotionFrame =
     "_ZN3app8lua_bind24MotionModule__frame_implEPNS_26BattleObjectModuleAccessorE";
+constexpr const char* kSymMotionKind =
+    "_ZN3app8lua_bind30MotionModule__motion_kind_implEPNS_26BattleObjectModuleAccessorE";
+constexpr const char* kSymKineticSpeedX =
+    "_ZN3app8lua_bind35KineticModule__get_sum_speed_x_implEPNS_26BattleObjectModuleAccessorEi";
+constexpr const char* kSymKineticSpeedY =
+    "_ZN3app8lua_bind35KineticModule__get_sum_speed_y_implEPNS_26BattleObjectModuleAccessorEi";
+constexpr const char* kSymCancelIsEnable =
+    "_ZN3app8lua_bind35CancelModule__is_enable_cancel_implEPNS_26BattleObjectModuleAccessorE";
 constexpr const char* kSymWorkGetInt =
     "_ZN3app8lua_bind24WorkModule__get_int_implEPNS_26BattleObjectModuleAccessorEi";
 constexpr const char* kSymWorkGetFloat =
@@ -174,6 +182,13 @@ inline float sanitize_nonneg(float v) {
     std::memcpy(&b, &v, sizeof(b));
     if (((b >> 23) & 0xFFu) == 0xFFu) return 0.0f; /* NaN / Inf */
     if (!(v > 0.0f)) return 0.0f;                  /* negative / -0 / zero */
+    return v;
+}
+
+inline float sanitize_finite(float v) {
+    uint32_t b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    if (((b >> 23) & 0xFFu) == 0xFFu) return 0.0f; /* NaN / Inf */
     return v;
 }
 
@@ -300,6 +315,8 @@ struct Symbols {
     uint64_t pos_x = 0, pos_y = 0, lr = 0;
     uint64_t damage = 0;
     uint64_t status_kind = 0, situation_kind = 0, motion_frame = 0;
+    uint64_t motion_kind = 0, kinetic_speed_x = 0, kinetic_speed_y = 0;
+    uint64_t cancel_is_enable = 0;
     uint64_t work_get_int = 0, work_get_float = 0, work_is_flag = 0;
     uint64_t status_is_changing = 0, stop_is_stop = 0;
     uint64_t fm_is_ready_go = 0, fm_is_result = 0, fm_entry_count = 0, fm_top_rank = 0;
@@ -409,6 +426,10 @@ void resolve_symbols_once(Ctx* c) {
     g_sym.status_kind      = resolve_opt(kSymStatusKind);
     g_sym.situation_kind   = resolve_opt(kSymSituationKind);
     g_sym.motion_frame     = resolve_opt(kSymMotionFrame);
+    g_sym.motion_kind      = resolve_opt(kSymMotionKind);
+    g_sym.kinetic_speed_x  = resolve_opt(kSymKineticSpeedX);
+    g_sym.kinetic_speed_y  = resolve_opt(kSymKineticSpeedY);
+    g_sym.cancel_is_enable = resolve_opt(kSymCancelIsEnable);
     g_sym.work_get_int     = resolve_opt(kSymWorkGetInt);
     g_sym.work_get_float   = resolve_opt(kSymWorkGetFloat);
     g_sym.work_is_flag     = resolve_opt(kSymWorkIsFlag);
@@ -707,6 +728,10 @@ void read_fighter_state(Ctx* c, uint64_t boma, SlotTrack& pt) {
 
     uint64_t stop = ld64(boma + 0x90);
     bool stopped = stop && ld8(stop + 0x3c) != 0;
+    if (g_sym.stop_is_stop) {
+        stopped = (call_boma_u64(c, g_sym.stop_is_stop, boma) & 1u) != 0;
+    }
+    fs.is_stop = stopped ? 1u : 0u;
     if (fs.status_id != pt.last_status || changing) {
         pt.last_status = fs.status_id;
         pt.status_frame = 0;
@@ -717,6 +742,22 @@ void read_fighter_state(Ctx* c, uint64_t boma, SlotTrack& pt) {
 
     uint64_t motion = ld64(boma + 0x88);
     if (motion) fs.motion_frame = ldf32(motion + 0x70);
+    if (g_sym.motion_kind) {
+        fs.motion_kind = call_boma_u64(c, g_sym.motion_kind, boma);
+    }
+    if (g_sym.kinetic_speed_x) {
+        float vx = 0.0f;
+        call_boma_u64(c, g_sym.kinetic_speed_x, boma, static_cast<uint64_t>(static_cast<uint32_t>(-1)), &vx);
+        fs.vx = sanitize_finite(vx);
+    }
+    if (g_sym.kinetic_speed_y) {
+        float vy = 0.0f;
+        call_boma_u64(c, g_sym.kinetic_speed_y, boma, static_cast<uint64_t>(static_cast<uint32_t>(-1)), &vy);
+        fs.vy = sanitize_finite(vy);
+    }
+    if (g_sym.cancel_is_enable) {
+        fs.can_cancel = (call_boma_u64(c, g_sym.cancel_is_enable, boma) & 1u) != 0 ? 1u : 0u;
+    }
 
     if (g_consts.shield_hp >= 0)
         fs.shield_hp = sanitize_nonneg(read_work_float_direct(boma, g_consts.shield_hp));

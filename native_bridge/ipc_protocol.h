@@ -31,7 +31,7 @@ extern "C" {
 #define SSBU_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-#define SSBU_IPC_VERSION         1u
+#define SSBU_IPC_VERSION         2u
 #define SSBU_IPC_STATE_MAGIC     0x55534253u /* "SBSU" LE */
 #define SSBU_IPC_ACTION_MAGIC    0x54434153u /* "SACT" LE */
 #define SSBU_IPC_NUM_PORTS       2u
@@ -95,8 +95,11 @@ typedef struct ControllerSnapshot {
 typedef struct FighterState {
     int32_t fighter_id;                        /* app::FighterKind ID (-1 if absent) */
     int32_t entry_id;                          /* Match entry/port index (-1 if absent) */
+    uint64_t motion_kind;                      /* MotionModule::motion_kind (Hash40) */
     float x;                                   /* PostureModule::pos_x */
     float y;                                   /* PostureModule::pos_y */
+    float vx;                                  /* KineticModule::get_sum_speed_x(-1) */
+    float vy;                                  /* KineticModule::get_sum_speed_y(-1) */
     float percent;                             /* DamageModule::damage */
     float shield_hp;                           /* WorkModule shield health */
     int32_t status_id;                         /* StatusModule::status_kind */
@@ -112,8 +115,12 @@ typedef struct FighterState {
     uint8_t is_offstage;                       /* Always 0 at IPC layer; derived in src/encoding.py from stage bounds */
     uint8_t is_amiibo;                         /* 0 or 1 */
     uint8_t situation_kind;                    /* StatusModule::situation_kind */
+    uint8_t is_stop;                           /* StopModule::is_stop (hitlag / freeze) */
+    uint8_t can_cancel;                        /* CancelModule::is_enable_cancel (IASA / cancel window) */
+    uint8_t pad[2];                            /* Alignment padding */
     ControllerSnapshot ctrl;                   /* Observed ControlModule snapshot */
     uint32_t cmd_flags[SSBU_IPC_CMD_FLAG_CATS];/* Parsed ControlModule cmd flags (cat1..4) */
+    uint32_t pad2;                             /* Keep 8-byte struct alignment */
 } FighterState;
 
 /* Engine -> Python packet sent once per logic frame. */
@@ -157,8 +164,8 @@ typedef struct ActionPacket {
 #pragma pack(pop)
 
 SSBU_STATIC_ASSERT(sizeof(ControllerSnapshot) == 20, "ControllerSnapshot must be 20 bytes");
-SSBU_STATIC_ASSERT(sizeof(FighterState) == 88, "FighterState must be 88 bytes");
-SSBU_STATIC_ASSERT(sizeof(StatePacket) == 208, "StatePacket must be 208 bytes");
+SSBU_STATIC_ASSERT(sizeof(FighterState) == 112, "FighterState must be 112 bytes");
+SSBU_STATIC_ASSERT(sizeof(StatePacket) == 256, "StatePacket must be 256 bytes");
 SSBU_STATIC_ASSERT(sizeof(PortAction) == 20, "PortAction must be 20 bytes");
 SSBU_STATIC_ASSERT(sizeof(ActionPacket) == 56, "ActionPacket must be 56 bytes");
 

@@ -10,16 +10,16 @@ from enum import IntEnum, IntFlag
 from typing import List
 
 
-IPC_VERSION = 1
+IPC_VERSION = 2
 IPC_STATE_MAGIC = 0x55534253  # "SBSU"
 IPC_ACTION_MAGIC = 0x54434153  # "SACT"
 NUM_PORTS = 2
 CMD_FLAG_CATS = 4
 
-STATE_PACKET_SIZE = 208
+STATE_PACKET_SIZE = 256
 ACTION_PACKET_SIZE = 56
 CONTROLLER_SNAPSHOT_SIZE = 20
-FIGHTER_STATE_SIZE = 88
+FIGHTER_STATE_SIZE = 112
 PORT_ACTION_SIZE = 20
 
 
@@ -154,8 +154,11 @@ class ControllerState:
 class PlayerState:
     fighter_id: int = -1
     entry_id: int = -1
+    motion_kind: int = 0
     x: float = 0.0
     y: float = 0.0
+    vx: float = 0.0
+    vy: float = 0.0
     percent: float = 0.0
     shield_hp: float = 0.0
     status_id: int = 0
@@ -171,6 +174,8 @@ class PlayerState:
     is_offstage: int = 0
     is_amiibo: int = 0
     situation_kind: int = 0
+    is_stop: int = 0
+    can_cancel: int = 0
     ctrl: ControllerState = field(default_factory=ControllerState)
     cmd_flags: List[int] = field(default_factory=lambda: [0, 0, 0, 0])
 
@@ -232,7 +237,7 @@ class GameState:
 # Struct definitions (asserted sizes match ipc_protocol.h static_asserts)
 # ---------------------------------------------------------------------------
 _CTRL_STRUCT = struct.Struct("<4fB3x")
-_FIGHTER_STRUCT = struct.Struct("<iiffffii" "fff" "BBbBBBBB" "4fB3x" "4I")
+_FIGHTER_STRUCT = struct.Struct("<iiQ6fii3fBBbBBBBBBB2x4fB3x4I4x")
 _HEADER_STRUCT = struct.Struct("<IHHIIBBbBIII")
 _PORT_ACTION_STRUCT = struct.Struct("<BB2x4f")
 _ACTION_HEADER_STRUCT = struct.Struct("<IHHII")
@@ -250,20 +255,23 @@ def _clamp_u8(v: int) -> int:
 
 
 def unpack_fighter(raw: bytes) -> PlayerState:
-    (fighter_id, entry_id, x, y, percent, shield_hp, status_id, status_frame,
+    (fighter_id, entry_id, motion_kind, x, y, vx, vy, percent, shield_hp, status_id, status_frame,
      motion_frame, hitstun, shieldstun, stocks, jumps_left, facing,
      on_ground, invulnerable, is_offstage, is_amiibo, situation_kind,
+     is_stop, can_cancel,
      sx, sy, csx, csy, buttons, cf0, cf1, cf2, cf3) = _FIGHTER_STRUCT.unpack(raw)
     return PlayerState(
         fighter_id=fighter_id,
         entry_id=entry_id,
-        x=x, y=y, percent=percent, shield_hp=shield_hp,
+        motion_kind=motion_kind,
+        x=x, y=y, vx=vx, vy=vy, percent=percent, shield_hp=shield_hp,
         status_id=status_id, status_frame=status_frame,
         motion_frame=motion_frame, hitstun_frames=hitstun, shieldstun_frames=shieldstun,
         stocks=stocks, jumps_left=jumps_left, facing=facing,
         on_ground=on_ground, invulnerable=invulnerable,
         is_offstage=is_offstage, is_amiibo=is_amiibo,
         situation_kind=situation_kind,
+        is_stop=is_stop, can_cancel=can_cancel,
         ctrl=ControllerState(sx, sy, csx, csy, buttons & int(Button.ALL)),
         cmd_flags=[cf0, cf1, cf2, cf3],
     )
@@ -271,14 +279,17 @@ def unpack_fighter(raw: bytes) -> PlayerState:
 
 def pack_fighter(player: PlayerState) -> bytes:
     return _FIGHTER_STRUCT.pack(
-        int(player.fighter_id), int(player.entry_id), float(player.x), float(player.y), float(player.percent),
-        float(player.shield_hp), int(player.status_id), int(player.status_frame),
+        int(player.fighter_id), int(player.entry_id), int(player.motion_kind) & 0xFFFFFFFFFFFFFFFF,
+        float(player.x), float(player.y), float(player.vx), float(player.vy),
+        float(player.percent), float(player.shield_hp),
+        int(player.status_id), int(player.status_frame),
         float(player.motion_frame), float(player.hitstun_frames), float(player.shieldstun_frames),
         _clamp_u8(player.stocks), _clamp_u8(player.jumps_left),
         -1 if player.facing < 0 else 1,
         1 if player.on_ground else 0, 1 if player.invulnerable else 0,
         1 if player.is_offstage else 0, 1 if player.is_amiibo else 0,
         _clamp_u8(player.situation_kind),
+        1 if player.is_stop else 0, 1 if player.can_cancel else 0,
         float(player.ctrl.stick_x), float(player.ctrl.stick_y),
         float(player.ctrl.cstick_x), float(player.ctrl.cstick_y),
         int(player.ctrl.buttons) & int(Button.ALL),
