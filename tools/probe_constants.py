@@ -37,14 +37,23 @@ LEGAL_STAGE_SPECS = {
     "animal_village": {"display": "Smashville", "debug": "animal_village", "edge": 70.5},
 }
 
-# Measured with tools/probe_constants.py's walk-off probe (OVERRIDE main stick toward the ledge,
-# last x with on_ground=1): these are the game's stage-ledge positions in world units.
+# Measured with tools/probe_geometry_live.py and walk-off probes (last x with on_ground=1).
 MEASURED_EDGES = {
     "battle_field": 79.4,
     "battle_field_s": 78.8,
-    "end": 78.9,
+    "end": 79.1,
     "poke_stadium2": 93.7,
     "animal_village": 70.2,
+}
+
+# Measured with tools/probe_geometry_live.py on Battlefield (stage_id=0).
+MEASURED_PLATFORMS = {
+    "battle_field": [
+        {"name": "left",  "y": 24.13, "x_left": -58.87, "x_right": -25.35},
+        {"name": "right", "y": 24.13, "x_left":  25.35, "x_right":  58.87},
+        {"name": "top",   "y": 47.2,  "x_left": -16.7,  "x_right":  16.7},
+    ],
+    "end": [],
 }
 
 _COMMON_ALIASES = {
@@ -203,8 +212,10 @@ def render_constants(results: dict, fighter_ids: dict[int, str]) -> str:
             "display_name": spec["display"],
             "debug_name": spec["debug"],
             "stage_id": int(r["stage_id"]) if r["stage_id"] is not None else None,
+            "edge_x": edge,
             "left_edge": -edge,
             "right_edge": edge,
+            "floor_y": 0.0,
             "stage_y": 0.0,
             "left_blast": bz[0],
             "right_blast": bz[1],
@@ -212,6 +223,7 @@ def render_constants(results: dict, fighter_ids: dict[int, str]) -> str:
             "bottom_blast": bz[3],
             "camera_range": list(rg),
             "blastzones": list(bz),
+            "platforms": MEASURED_PLATFORMS.get(key, []),
         }
     fighter_names = {int(k): v for k, v in sorted(fighter_ids.items())}
     lines = []
@@ -226,11 +238,12 @@ def render_constants(results: dict, fighter_ids: dict[int, str]) -> str:
     lines.append("LEGAL_STAGES: dict[str, dict[str, Any]] = {")
     for key, st in stages.items():
         lines.append(f"    {key!r}: {{")
-        for k in ("name", "display_name", "debug_name", "stage_id", "left_edge", "right_edge",
-                  "stage_y", "left_blast", "right_blast", "top_blast", "bottom_blast"):
+        for k in ("name", "display_name", "debug_name", "stage_id", "edge_x", "left_edge", "right_edge",
+                  "floor_y", "stage_y", "left_blast", "right_blast", "top_blast", "bottom_blast"):
             lines.append(f"        {k!r}: {st[k]!r},")
         lines.append(f"        'camera_range': {st['camera_range']!r},")
         lines.append(f"        'blastzones': {st['blastzones']!r},")
+        lines.append(f"        'platforms': {st['platforms']!r},")
         lines.append("    },")
     lines.append("}")
     lines.append("")

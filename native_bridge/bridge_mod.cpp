@@ -974,11 +974,29 @@ void exchange_ipc_frame(Ctx* c, bool refresh_state = true) {
     }
     sp.num_ports = active;
 
-    if (sp.match_state == SSBU_MATCH_RESULTS && g_sym.fm_top_rank) {
+    if (sp.match_state == SSBU_MATCH_RESULTS) {
         uint64_t mgr = get_fighter_manager();
+        uint8_t s0 = sp.players[0].stocks;
+        uint8_t s1 = sp.players[1].stocks;
         if (mgr) {
-            int32_t top = static_cast<int32_t>(call_boma_u64(c, g_sym.fm_top_rank, mgr) & 0xFFu);
-            if (top == 0 || top == 1) sp.winner_port = static_cast<int8_t>(top);
+            s0 = read_stocks_for_entry(mgr, 0);
+            s1 = read_stocks_for_entry(mgr, 1);
+            sp.players[0].stocks = s0;
+            sp.players[1].stocks = s1;
+        }
+        int8_t win = -1;
+        if (s0 > s1) win = 0;
+        else if (s1 > s0) win = 1;
+        else if (sp.players[0].status_id == 181 && sp.players[1].status_id != 181) win = 1;
+        else if (sp.players[1].status_id == 181 && sp.players[0].status_id != 181) win = 0;
+        sp.winner_port = win;
+        if (!g_results_sent) {
+            char wbuf[160];
+            std::snprintf(wbuf, sizeof(wbuf),
+                          "[bridge] results match=%u: stocks=(%u,%u) status=(%d,%d) winner=%d",
+                          sp.match_id, s0, s1, sp.players[0].status_id, sp.players[1].status_id,
+                          static_cast<int>(win));
+            log_msg(wbuf);
         }
     }
 

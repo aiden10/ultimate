@@ -32,8 +32,8 @@ def main(argv=None) -> int:
     ap.add_argument("--keep-worker", action="store_true")
     args = ap.parse_args(argv)
     n = int(args.matches)
-    stages = list(LEGAL_STAGES.keys())
-    opponents = ["mario", "fox", "lucina", "wolf", "captain"]
+    stages = ["end", "battle_field"]
+    opponents = ["ganon", "captain", "lucina", "roy", "ike"]
     lines = []
     expected = []
     for i in range(n):
@@ -41,7 +41,7 @@ def main(argv=None) -> int:
         stage = stages[i % len(stages)]
         p2 = opponents[i % len(opponents)]
         dm = build_debug_match(
-            "lucina", p2, p1_type="cpu", p2_type="cpu", cpu=9,
+            "ganon", p2, p1_type="cpu", p2_type="cpu", cpu=9,
             stage=stage, stock=int(args.stock), items="off", hazards="off",
             time_minutes=int(args.time_minutes), extra={"seed": str(seed)},
         )

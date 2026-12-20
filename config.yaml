@@ -1,24 +1,22 @@
 # SSBU Recurrent Actor-Critic configuration (v13.0.5 / OpenSmash-Ultimate)
+# Scope: Ganondorf v1 (pure melee opponents, zero projectiles)
 
 project: ssbu_ai
 game_version: "13.0.5"
 
-# --- Initial v1 scope --------------------------------------------------------
-target_fighter: lucina
+# --- Initial v1 scope (Ganondorf, pure melee) --------------------------------
+target_fighter: ganon
 opponent_pool:
-  - fox
-  - lucina
-  - wolf
-  - mario
+  - ganon
   - captain
+  - lucina
+  - roy
+  - ike
 legal_stages:
-  - battle_field        # Battlefield
-  - battle_field_s      # Small Battlefield
-  - end                 # Final Destination
-  - poke_stadium2       # Pokemon Stadium 2
-  - animal_village      # Smashville
+  - end                 # Final Destination (raw_stage_id=3)
+  - battle_field        # Battlefield (raw_stage_id=0)
 
-# Exact world-unit bounds used by src/constants.py (filled with measured stage data).
+# Exact world-unit bounds live in src/constants.py (probed from v13.0.5).
 stage_bounds: {}
 
 match:
@@ -44,24 +42,26 @@ native:
   headless: true
   fast_forward: true
   mute: true
-  skip_movies: 120
-  connect_timeout_s: 300
-  read_timeout_s: 30
-  normalize_amiibo_for_bc: false   # no verified Amiibo marker yet; never enable for Lv9 CPU collection
+  skip_movies: 30
+  connect_timeout_s: 180
+  read_timeout_s: 60
+  normalize_amiibo_for_bc: false   # Amiibo nn::nfp still stubbed; never enable for Lv.9 CPU collection
 
 workers:
   count: 4
   max_jobs: 4
+  matches_per_proc: 20
   seed_base: 1
 
-# --- Observation / action schema --------------------------------------------
+# --- Observation / action schema (IPC v2) ------------------------------------
 encoding:
-  # continuous features: self/opp x,y /100, percent /100, stocks /3, shield /50,
-  # status frame coarse/fine, finite-diff velocities, jumps, flags, relative dx/dy,
-  # hitstun/60, shieldstun/30
-  continuous_dim: 36
+  # continuous features: self/opp x,y /100, vx,vy, percent /100, stocks /3, shield /50,
+  # status frame coarse/fine, motion_frame, jumps, flags, is_stop, can_cancel,
+  # relative dx/dy, hitstun/60, shieldstun/30
+  ipc_version: 2
+  continuous_dim: 38
   status_frame_fine: 16
-  action_vocab: common_plus_fighter_local
+  action_vocab: status_and_motion_kind
   mirror_prob: 0.5
   input_noise_std: 0.01
   reaction_delay_frames: 12
@@ -118,7 +118,6 @@ rl:
   refresh_anchor_every: 50
   refresh_kl_coef: 0.01
 
-  # Ultimate reward shaping
   reward:
     damage_dealt: 0.008
     damage_taken: -0.006
@@ -147,6 +146,7 @@ rl:
 paths:
   state_dir: state
   data_dir: data
+  raw_replays: data/raw_replays
   train_shards: data/train_shards
   val_shards: data/val_shards
   checkpoints_dir: checkpoints

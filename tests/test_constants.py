@@ -46,12 +46,24 @@ class ConstantsTest(unittest.TestCase):
             self.assertEqual(b["blastzones"], [b["left_blast"], b["right_blast"], b["top_blast"], b["bottom_blast"]])
 
     def test_fighter_ids(self):
-        for name, expected in {"mario": 0, "fox": 7, "captain": 11, "lucina": 22, "wolf": 47}.items():
+        for name, expected in {"mario": 0, "fox": 7, "captain": 11, "lucina": 22, "ganon": 24, "roy": 26, "ike": 35, "wolf": 47}.items():
             self.assertEqual(FIGHTER_NAME_TO_ID[name], expected)
             self.assertEqual(FIGHTER_ID_TO_NAME[expected], name)
-        for required in ("mario", "fox", "lucina", "wolf", "captain"):
+        for required in ("ganon", "captain", "lucina", "roy", "ike"):
             self.assertIn(required, FIGHTER_NAME_TO_ID)
         self.assertGreaterEqual(len(FIGHTER_NAME_TO_ID), 70)
+
+    def test_bf_platforms_and_fd(self):
+        bf = LEGAL_STAGES["battle_field"]
+        self.assertEqual(len(bf["platforms"]), 3)
+        by_name = {p["name"]: p for p in bf["platforms"]}
+        self.assertAlmostEqual(by_name["left"]["y"], 24.13, places=2)
+        self.assertAlmostEqual(by_name["right"]["y"], 24.13, places=2)
+        self.assertAlmostEqual(by_name["top"]["y"], 47.2, places=2)
+        self.assertAlmostEqual(by_name["left"]["x_left"], -by_name["right"]["x_right"], places=2)
+        self.assertAlmostEqual(by_name["left"]["x_right"], -by_name["right"]["x_left"], places=2)
+        self.assertEqual(LEGAL_STAGES["end"]["platforms"], [])
+        self.assertAlmostEqual(LEGAL_STAGES["end"]["edge_x"], 79.1, places=1)
 
     def test_aliases_and_resolution(self):
         self.assertEqual(resolve_stage("battlefield"), "battle_field")
