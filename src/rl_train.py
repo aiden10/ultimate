@@ -452,6 +452,9 @@ def train_rl(args) -> None:
     total_frames = 0
     total_matches = 0
     best_score = -1e9
+    recent_scores: Deque[float] = collections.deque(maxlen=5)
+    # Keep per-opponent stats for diagnosing weak matchups across the run.
+    opp_stats: Dict[str, Dict[str, float]] = {}
 
     save_rl_checkpoint(latest_path, ac, spec_data, update=0, total_frames=0, total_matches=0)
 
@@ -496,8 +499,15 @@ def train_rl(args) -> None:
                     total_matches += 1
                     if ms.opponent_type == "selfplay" and ms.opponent_ckpt:
                         pool.record(ms.opponent_ckpt, st.get("won"))
+                        opp_key = "selfplay"
                     else:
                         curr.record_cpu(st.get("won"), int(st.get("sds", 0)))
+                        opp_key = f"cpu_lv{ms.cpu_level}_{ms.opponent}"
+                    os_entry = opp_stats.setdefault(opp_key, {"games": 0.0, "wins": 0.0, "sds": 0.0})
+                    if st.get("won") is not None:
+                        os_entry["games"] += 1.0
+                        os_entry["wins"] += 1.0 if st["won"] else 0.0
+                    os_entry["sds"] += float(st.get("sds", 0))
                 except Exception as exc:
                     print(f"[rl] upd={upd} worker={ms.worker_id} rollout failed: {exc}", flush=True)
 
@@ -583,10 +593,20 @@ def train_rl(args) -> None:
         save_rl_checkpoint(latest_path, ac, spec_data, update=upd,
                            total_frames=total_frames, total_matches=total_matches, metrics=row)
         score = curr.cpu_level * 2.0 + wr * 5.0 - avg_sd * 1.5
-        if not value_only and score > best_score:
-            best_score = score
-            save_rl_checkpoint(best_path, ac, spec_data, update=upd,
-                               total_frames=total_frames, total_matches=total_matches, metrics=row)
+        if not value_only:
+            recent_scores.append(score)
+            roll_score = float(np.mean(recent_scores))
+            if len(recent_scores) >= min(3, int(args.updates)) and roll_score > best_score:
+                best_score = roll_score
+                save_rl_checkpoint(best_path, ac, spec_data, update=upd,
+                                   total_frames=total_frames, total_matches=total_matches,
+                                   metrics={**row, "rolling_score": round(roll_score, 4)})
+        if opp_stats and upd % 10 == 0:
+            summary = " ".join(
+                f"{k}={int(v['wins'])}/{int(v['games'])}"
+                for k, v in sorted(opp_stats.items()) if v["games"] > 0
+            )
+            print(f"[rl] opp_stats@{upd:03d}: {summary}", flush=True)
 
         if args.snapshot_every > 0 and upd % int(args.snapshot_every) == 0:
             pool.add_snapshot(latest_path, upd)
