@@ -28,6 +28,12 @@ if str(AI_ROOT) not in sys.path:
 from libultimate import ActionFlags, ControlMode, Console, GameState, MatchState  # noqa: E402
 from libultimate.console import build_debug_match, default_multi_menu_sequence  # noqa: E402
 from libultimate.controller import Controller, ControllerAction  # noqa: E402
+from libultimate.replay import (  # noqa: E402
+    ReplayValidationError,
+    episode_from_states,
+    save_raw_episode,
+    validate_raw_episode,
+)
 
 from .constants import compute_is_offstage  # noqa: E402
 from .encoding import (  # noqa: E402
@@ -198,6 +204,60 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
     }
 
 
+def _save_human_replay(
+    buf: List[GameState],
+    *,
+    record_dir: Path,
+    agent_port: int,
+    checkpoint_path: str,
+    stock: int,
+    time_minutes: int,
+    elapsed_wall_sec: float = 0.0,
+    is_human: bool = True,
+) -> Optional[Path]:
+    """Save a recorded match (human vs AI or eval) into the canonical schema v1 .npz format."""
+    if not buf:
+        return None
+    record_dir.mkdir(parents=True, exist_ok=True)
+    opp_port = 1 - int(agent_port)
+    p_types = ["ai", "human" if is_human else "cpu"]
+    if agent_port == 1:
+        p_types.reverse()
+    ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    mid = int(buf[0].match_id)
+    fname = f"{'human' if is_human else 'eval'}_{ts}_m{mid:04d}.npz"
+    out_path = record_dir / fname
+    ep = episode_from_states(
+        buf,
+        worker_id=int(buf[0].worker_id),
+        match_index=mid,
+        target_port=opp_port if is_human else agent_port,
+        p1_type=p_types[0],
+        p2_type=p_types[1],
+        p1_cpu=0 if p_types[0] != "cpu" else 9,
+        p2_cpu=0 if p_types[1] != "cpu" else 9,
+        stock=int(stock),
+        time_minutes=int(time_minutes),
+        items="off",
+        hazards="off",
+        elapsed_wall_sec=elapsed_wall_sec,
+        extra_meta={
+            "source": "human_vs_ai" if is_human else "eval_vs_cpu",
+            "ai_checkpoint": str(checkpoint_path),
+            "ai_port": int(agent_port),
+            "human_port": int(opp_port) if is_human else -1,
+        },
+    )
+    try:
+        validate_raw_episode(ep, min_frames=120, require_winner=False, require_active_inputs=False)
+    except ReplayValidationError as exc:
+        print(f"[record] skipped match#{mid}: {exc}", flush=True)
+        return None
+    saved = save_raw_episode(out_path, ep)
+    print(f"[record] saved {saved} ({int(ep['frame'].shape[0])} frames, target_port={opp_port if is_human else agent_port})", flush=True)
+    return saved
+
+
 def run_eval(args) -> Dict[str, float]:
     torch.set_num_threads(1)
     model, spec, _ckpt = load_bc_checkpoint(args.checkpoint, device=args.device)
@@ -212,15 +272,22 @@ def run_eval(args) -> Dict[str, float]:
     )
 
     n = int(args.matches)
-    p1_type = "cpu"
-    p2_type = "human" if args.human else "cpu"
-    agent_port = 0
+    agent_port = int(getattr(args, "agent_port", 0))
+    if agent_port not in (0, 1):
+        raise ValueError(f"agent_port must be 0 or 1, got {agent_port}")
     if args.human:
-        p1_type = "human"  # AI on port 0, human on port 1 (or swapped if needed)
+        p1_type = "human"
         p2_type = "human"
+        p1_name = args.fighter if agent_port == 0 else args.opponent
+        p2_name = args.opponent if agent_port == 0 else args.fighter
+    else:
+        p1_type = "cpu"
+        p2_type = "cpu"
+        p1_name = args.fighter if agent_port == 0 else args.opponent
+        p2_name = args.opponent if agent_port == 0 else args.fighter
     match_lines = [
         build_debug_match(
-            args.fighter, args.opponent,
+            p1_name, p2_name,
             p1_type=p1_type, p2_type=p2_type,
             cpu=int(args.cpu_level), cpu1=int(args.cpu_level), cpu2=int(args.cpu_level),
             stage=args.stage, stock=int(args.stock), time_minutes=int(args.time_minutes),
@@ -230,11 +297,15 @@ def run_eval(args) -> Dict[str, float]:
     ]
 
     headless = not bool(args.human or args.windowed)
+    record_dir = Path(args.record_dir) if getattr(args, "record_dir", None) else None
     match_states_buf: Dict[int, List[GameState]] = {}
+    match_t0: Dict[int, float] = {}
     all_stats: List[Dict[str, float]] = []
 
     def _policy(st: GameState):
         mid = int(st.match_id)
+        if mid not in match_t0:
+            match_t0[mid] = time.monotonic()
         match_states_buf.setdefault(mid, []).append(st)
         act = agent.step(st, self_port=agent_port)
         if act is None:
@@ -245,6 +316,18 @@ def run_eval(args) -> Dict[str, float]:
 
     def _on_end(rec) -> None:
         buf = match_states_buf.pop(rec.match_id, [])
+        elapsed = time.monotonic() - match_t0.pop(rec.match_id, time.monotonic())
+        if record_dir is not None and buf:
+            _save_human_replay(
+                buf,
+                record_dir=record_dir,
+                agent_port=agent_port,
+                checkpoint_path=str(args.checkpoint),
+                stock=int(args.stock),
+                time_minutes=int(args.time_minutes),
+                elapsed_wall_sec=elapsed,
+                is_human=bool(args.human),
+            )
         st = _compute_match_stats(buf, agent_port)
         if st:
             all_stats.append(st)
@@ -312,6 +395,8 @@ def main(argv=None) -> int:
     ap.add_argument("--no-sample-cstick", dest="sample_cstick", action="store_false")
     ap.add_argument("--windowed", action="store_true")
     ap.add_argument("--human", action="store_true")
+    ap.add_argument("--agent-port", type=int, default=0, choices=(0, 1), help="port controlled by AI (0=P1, 1=P2)")
+    ap.add_argument("--record-dir", default=None, help="save recorded matches as schema v1 .npz replays here")
     ap.add_argument("--worker-id", type=int, default=50)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out-json", default=None)
