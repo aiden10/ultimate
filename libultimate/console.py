@@ -114,8 +114,7 @@ _FIRST_MENU_SEQUENCE = """@movie
 """
 
 _NEXT_MATCH_BLOCK = """@results:{prev}
-@until:38-50/30:A/45
-@draws:2500-9000/30
+@until:2500-9000/30:A/60
 60:SUP/30 20:SLEFT/18 30:A
 90:PLUS
 100:A
