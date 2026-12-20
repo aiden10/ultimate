@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Live inference agent & evaluator for OpenSmash-Ultimate (headless batch & windowed human play).
+
+Melee build-log safeguards enforced by default:
+  * Strictly gates GRU updates on ``match_state == MatchState.IN_GAME`` (never feeds menus/countdowns).
+  * Unbiased stochastic autoregressive sampling at ``temperature=1.0`` (breaks prev_action neutral deadlock).
+  * Matches ``reaction_delay_frames`` FIFO deque (0 for BC, 12 for RL).
+  * Tracks offstage air-dodges/min separately from onstage air-dodges/min.
+  * Sets ``torch.set_num_threads(1)`` in worker/eval mode to prevent CPU contention.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Deque, Dict, List, Optional
+
+import numpy as np
+import torch
+
+AI_ROOT = Path(__file__).resolve().parent.parent
+if str(AI_ROOT) not in sys.path:
+    sys.path.insert(0, str(AI_ROOT))
+
+from libultimate import ActionFlags, ControlMode, Console, GameState, MatchState  # noqa: E402
+from libultimate.console import build_debug_match, default_multi_menu_sequence  # noqa: E402
+from libultimate.controller import Controller, ControllerAction  # noqa: E402
+
+from .constants import compute_is_offstage  # noqa: E402
+from .encoding import (  # noqa: E402
+    CSTICK_CLASS_TO_XY,
+    ESCAPE_AIR_STATUS_ID,
+    EncodingSpec,
+    encode_live_frame,
+)
+from .model import UltimateBCModel, load_bc_checkpoint  # noqa: E402
+
+
+class LiveUltimateAgent:
+    """Stateful single-frame policy wrapper carrying GRU ``hx`` and ``prev_action``."""
+
+    def __init__(
+        self,
+        model: UltimateBCModel,
+        spec: EncodingSpec,
+        *,
+        device: str | torch.device = "cpu",
+        temperature: float = 1.0,
+        sample_buttons: bool = True,
+        sample_main: bool = True,
+        sample_cstick: bool = True,
+        reaction_delay_frames: int = 0,
+    ):
+        self.model = model
+        self.model.eval()
+        self.spec = spec
+        self.device = torch.device(device)
+        self.temperature = float(temperature)
+        self.sample_buttons = bool(sample_buttons)
+        self.sample_main = bool(sample_main)
+        self.sample_cstick = bool(sample_cstick)
+        self.reaction_delay_frames = max(0, int(reaction_delay_frames))
+
+        self._hx: Optional[torch.Tensor] = None
+        self._match_id: Optional[int] = None
+        self._delay_queue: Deque[GameState] = collections.deque()
+        self._prev_btn: int = spec.btn_pad_idx
+        self._prev_main: int = spec.main_pad_idx
+        self._prev_cstick: int = spec.cstick_pad_idx
+
+    def reset(self, match_id: Optional[int] = None) -> None:
+        self._hx = None
+        self._match_id = match_id
+        self._delay_queue.clear()
+        self._prev_btn = self.spec.btn_pad_idx
+        self._prev_main = self.spec.main_pad_idx
+        self._prev_cstick = self.spec.cstick_pad_idx
+
+    def step(self, state: GameState, self_port: int = 0) -> Optional[ControllerAction]:
+        if int(state.match_id) != self._match_id:
+            self.reset(int(state.match_id))
+
+        # Strictly gate GRU updates on IN_GAME (Melee §4 lesson).
+        if int(state.match_state) != int(MatchState.IN_GAME):
+            return None
+
+        # FIFO observation delay queue (0 for BC, 10-15 for RL / human-like eval).
+        self._delay_queue.append(state)
+        if len(self._delay_queue) <= self.reaction_delay_frames:
+            return ControllerAction(mode=int(ControlMode.OVERRIDE))
+        obs_state = self._delay_queue.popleft()
+
+        enc = encode_live_frame(obs_state, self_port, self.spec)
+        obs = {
+            "cont": torch.from_numpy(enc["cont"]).to(self.device).view(1, 1, -1),
+            "self_status": torch.tensor([[enc["self_status"]]], dtype=torch.long, device=self.device),
+            "opp_status": torch.tensor([[enc["opp_status"]]], dtype=torch.long, device=self.device),
+            "self_motion": torch.tensor([[enc["self_motion"]]], dtype=torch.long, device=self.device),
+            "opp_motion": torch.tensor([[enc["opp_motion"]]], dtype=torch.long, device=self.device),
+            "self_char": torch.tensor([[enc["self_char"]]], dtype=torch.long, device=self.device),
+            "opp_char": torch.tensor([[enc["opp_char"]]], dtype=torch.long, device=self.device),
+            "stage_idx": torch.tensor([[enc["stage_idx"]]], dtype=torch.long, device=self.device),
+            "prev_btn": torch.tensor([[self._prev_btn]], dtype=torch.long, device=self.device),
+            "prev_main": torch.tensor([[self._prev_main]], dtype=torch.long, device=self.device),
+            "prev_cstick": torch.tensor([[self._prev_cstick]], dtype=torch.long, device=self.device),
+        }
+        if self._hx is None:
+            self._hx = self.model.init_hidden(1, self.device)
+
+        btn_idx, main_idx, cs_idx, self._hx = self.model.act_step(
+            obs, self._hx,
+            temperature=self.temperature,
+            sample_buttons=self.sample_buttons,
+            sample_main=self.sample_main,
+            sample_cstick=self.sample_cstick,
+        )
+        self._prev_btn = btn_idx
+        self._prev_main = main_idx
+        self._prev_cstick = cs_idx
+
+        btn_mask = self.spec.decode_button_combo(btn_idx)
+        sx, sy = self.spec.decode_main_stick(main_idx)
+        cx, cy = CSTICK_CLASS_TO_XY[cs_idx]
+        return ControllerAction(
+            mode=int(ControlMode.OVERRIDE),
+            buttons=btn_mask,
+            stick_x=sx, stick_y=sy,
+            cstick_x=cx, cstick_y=cy,
+        )
+
+
+def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, float]:
+    ig = [s for s in states if int(s.match_state) == int(MatchState.IN_GAME)]
+    if not ig:
+        return {}
+    opp_port = 1 - agent_port
+    dmg_dealt = 0.0
+    dmg_taken = 0.0
+    sds = 0
+    offstage_ad = 0
+    onstage_ad = 0
+    btn_press_frames = 0
+    last_dmg_frame = -10**9
+    prev_self_st = -1
+    prev_self_stk = int(ig[0].players[agent_port].stocks)
+    prev_self_pct = float(ig[0].players[agent_port].percent)
+    prev_opp_pct = float(ig[0].players[opp_port].percent)
+
+    for i, s in enumerate(ig):
+        sp = s.players[agent_port]
+        op = s.players[opp_port]
+        d_opp = float(op.percent) - prev_opp_pct
+        d_self = float(sp.percent) - prev_self_pct
+        if d_opp > 0.1:
+            dmg_dealt += d_opp
+        if d_self > 0.1:
+            dmg_taken += d_self
+            last_dmg_frame = i
+        if int(sp.ctrl.buttons) != 0:
+            btn_press_frames += 1
+
+        offstage = compute_is_offstage(sp, s.stage_id)
+        if int(sp.status_id) == ESCAPE_AIR_STATUS_ID and prev_self_st != ESCAPE_AIR_STATUS_ID:
+            if offstage:
+                offstage_ad += 1
+            else:
+                onstage_ad += 1
+
+        if int(sp.stocks) < prev_self_stk:
+            if (i - last_dmg_frame) > 180 or prev_self_pct < 60.0:
+                sds += 1
+        prev_self_st = int(sp.status_id)
+        prev_self_stk = int(sp.stocks)
+        prev_self_pct = float(sp.percent)
+        prev_opp_pct = float(op.percent)
+
+    minutes = max(1e-6, len(ig) / 3600.0)
+    last = ig[-1]
+    winner = -1
+    for s in reversed(states):
+        if int(s.match_state) == int(MatchState.RESULTS):
+            winner = int(s.winner_port)
+            break
+    return {
+        "frames": float(len(ig)),
+        "won": 1.0 if winner == agent_port else 0.0,
+        "self_stocks": float(last.players[agent_port].stocks),
+        "opp_stocks": float(last.players[opp_port].stocks),
+        "dmg_dealt": dmg_dealt,
+        "dmg_taken": dmg_taken,
+        "sds": float(sds),
+        "offstage_ad_per_min": offstage_ad / minutes,
+        "onstage_ad_per_min": onstage_ad / minutes,
+        "btn_press_rate": btn_press_frames / max(1, len(ig)),
+    }
+
+
+def run_eval(args) -> Dict[str, float]:
+    torch.set_num_threads(1)
+    model, spec, _ckpt = load_bc_checkpoint(args.checkpoint, device=args.device)
+    agent = LiveUltimateAgent(
+        model, spec,
+        device=args.device,
+        temperature=float(args.temperature),
+        sample_buttons=bool(args.sample_buttons),
+        sample_main=bool(args.sample),
+        sample_cstick=bool(args.sample_cstick),
+        reaction_delay_frames=int(args.delay),
+    )
+
+    n = int(args.matches)
+    p1_type = "cpu"
+    p2_type = "human" if args.human else "cpu"
+    agent_port = 0
+    if args.human:
+        p1_type = "human"  # AI on port 0, human on port 1 (or swapped if needed)
+        p2_type = "human"
+    match_lines = [
+        build_debug_match(
+            args.fighter, args.opponent,
+            p1_type=p1_type, p2_type=p2_type,
+            cpu=int(args.cpu_level), cpu1=int(args.cpu_level), cpu2=int(args.cpu_level),
+            stage=args.stage, stock=int(args.stock), time_minutes=int(args.time_minutes),
+            items="off", hazards="off", extra={"seed": str(int(args.seed_base) + i)},
+        )
+        for i in range(n)
+    ]
+
+    headless = not bool(args.human or args.windowed)
+    match_states_buf: Dict[int, List[GameState]] = {}
+    all_stats: List[Dict[str, float]] = []
+
+    def _policy(st: GameState):
+        mid = int(st.match_id)
+        match_states_buf.setdefault(mid, []).append(st)
+        act = agent.step(st, self_port=agent_port)
+        if act is None:
+            return None
+        ctrl = Controller()
+        ctrl.set(agent_port, act)
+        return ctrl
+
+    def _on_end(rec) -> None:
+        buf = match_states_buf.pop(rec.match_id, [])
+        st = _compute_match_stats(buf, agent_port)
+        if st:
+            all_stats.append(st)
+            print(
+                f"[eval] match#{rec.match_id} won={int(st['won'])} "
+                f"dmg={st['dmg_dealt']:.1f}/{st['dmg_taken']:.1f} sds={int(st['sds'])} "
+                f"off_ad/m={st['offstage_ad_per_min']:.2f} on_ad/m={st['onstage_ad_per_min']:.2f} "
+                f"btn_rate={st['btn_press_rate']:.3f}",
+                flush=True,
+            )
+
+    console = Console(worker_id=int(args.worker_id), read_timeout=60.0, connect_timeout=180.0)
+    try:
+        console.serve_matches(
+            _policy,
+            matches=match_lines,
+            max_matches=n,
+            seq=default_multi_menu_sequence(n),
+            shutdown_on_last_results=headless,
+            on_match_end=_on_end,
+            launch_kwargs={
+                "headless": headless,
+                "fast_forward": headless,
+                "mute": headless,
+                "renderer": "null" if headless else "auto",
+                "skip_movies": 30,
+            },
+        )
+    finally:
+        console.close(terminate=True)
+
+    if not all_stats:
+        return {}
+    agg = {k: float(np.mean([s[k] for s in all_stats])) for k in all_stats[0]}
+    ratio = agg["dmg_dealt"] / max(1e-6, agg["dmg_taken"])
+    print(
+        f"[eval] SUMMARY ({len(all_stats)} matches vs Lv.{args.cpu_level} {args.opponent} on {args.stage}): "
+        f"win={agg['won']:.2%} dmg={agg['dmg_dealt']:.1f}/{agg['dmg_taken']:.1f} ({ratio:.2f}x) "
+        f"sds={agg['sds']:.2f} off_ad/m={agg['offstage_ad_per_min']:.2f} "
+        f"on_ad/m={agg['onstage_ad_per_min']:.2f} btn_rate={agg['btn_press_rate']:.3f}",
+        flush=True,
+    )
+    if args.out_json:
+        out = Path(args.out_json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"summary": agg, "matches": all_stats}, indent=2), encoding="utf-8")
+    return agg
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--fighter", default="ganon")
+    ap.add_argument("--opponent", default="lucina")
+    ap.add_argument("--cpu-level", type=int, default=5)
+    ap.add_argument("--stage", default="end")
+    ap.add_argument("--stock", type=int, default=3)
+    ap.add_argument("--time-minutes", type=int, default=7)
+    ap.add_argument("--matches", type=int, default=20)
+    ap.add_argument("--seed-base", type=int, default=1001)
+    ap.add_argument("--delay", type=int, default=0, help="reaction_delay_frames (0 for BC, 12 for RL)")
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--no-sample", dest="sample", action="store_false")
+    ap.add_argument("--no-sample-buttons", dest="sample_buttons", action="store_false")
+    ap.add_argument("--no-sample-cstick", dest="sample_cstick", action="store_false")
+    ap.add_argument("--windowed", action="store_true")
+    ap.add_argument("--human", action="store_true")
+    ap.add_argument("--worker-id", type=int, default=50)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--out-json", default=None)
+    args = ap.parse_args(argv)
+    run_eval(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -55,11 +55,11 @@ workers:
 
 # --- Observation / action schema (IPC v2) ------------------------------------
 encoding:
-  # continuous features: self/opp x,y /100, vx,vy, percent /100, stocks /3, shield /50,
-  # status frame coarse/fine, motion_frame, jumps, flags, is_stop, can_cancel,
-  # relative dx/dy, hitstun/60, shieldstun/30
+  # continuous features (CONT_DIM=48): 20 self + 20 opp (x,y /100, vx,vy, pct /100, stocks /3,
+  # shield /50, status_frame coarse/fine, motion_frame, jumps, facing, flags, is_stop, can_cancel,
+  # hitstun/60, shieldstun/30) + 8 rel/geometry (dx,dy,dist, edge/floor margins, bottom_bz_margin)
   ipc_version: 2
-  continuous_dim: 38
+  continuous_dim: 48
   status_frame_fine: 16
   action_vocab: status_and_motion_kind
   mirror_prob: 0.5
