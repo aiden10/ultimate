@@ -121,6 +121,8 @@ constexpr uint64_t kInputGetStickAddr = 0x71003f7410ull; /* vtable slot 0x20: ma
 constexpr uint64_t kInputGetSubAddr   = 0x71003f7420ull; /* vtable slot 0x28: sub-stick q0 (if used) */
 constexpr uint64_t kInputGetBtnAddr   = 0x71003f7430ull; /* vtable slot 0x30: raw button mask */
 constexpr uint64_t kInputGetRawAddr   = 0x71003f7800ull; /* vtable slot 0x88: raw/no-clamp stick q0 */
+constexpr uint64_t kInputUpdateAddr = 0x71003f9140ull; /* input refresh: copies getters into P; C-stick injected after it returns */
+constexpr uint64_t kUpdateAirKindAddr = 0x71006be630ull; /* FighterControlModuleImpl::update_attack_air_kind */
 constexpr uint64_t kFrameEndAddr      = 0x71038701e0ull; /* FRAME_END */
 constexpr uint64_t kBtnTableAddr      = 0x7104539fecull; /* CONTROL_PAD_BUTTON kind -> raw bit */
 constexpr uint64_t kMatchBlockAddr    = 0x71052c51b0ull; /* stage id at +0x420 */
@@ -140,6 +142,11 @@ constexpr uint32_t kNoFighterId = 0x50000000u;
 // ---------------------------------------------------------------------------
 // Guest-memory helpers
 // ---------------------------------------------------------------------------
+inline uint8_t ld8(uint64_t addr) {
+    uint8_t v = 0;
+    std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(v));
+    return v;
+}
 inline uint32_t ld32(uint64_t addr) {
     uint32_t v = 0;
     std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(v));
@@ -247,6 +254,8 @@ HookOrig g_in_stick_orig = nullptr;
 HookOrig g_in_sub_orig = nullptr;
 HookOrig g_in_btn_orig = nullptr;
 HookOrig g_in_raw_orig = nullptr;
+HookOrig g_input_update_orig = nullptr;
+HookOrig g_air_kind_orig = nullptr;
 SRWLOCK g_lock = SRWLOCK_INIT;
 
 HANDLE g_pipe = INVALID_HANDLE_VALUE;
@@ -266,9 +275,12 @@ struct SlotTrack {
     uint64_t boma = 0;
     uint64_t obj = 0;
     uint64_t in_obj = 0;
+    uint64_t input_p = 0;
     int32_t entry_id = -1;
     int32_t last_status = -1;
     int32_t status_frame = 0;
+    int32_t fighter_id = -1;
+    int32_t jump_max = -1;
     bool seen_this_frame = false;
     bool done_this_frame = false;
     FighterState state = {}; /* ctrl/flags captured before scripts; state refreshed at exchange */
@@ -451,6 +463,13 @@ void resolve_symbols_once(Ctx* c) {
             g_consts.damage_status_ids[g_consts.damage_status_count++] = v;
         }
     }
+    {
+        char buf[256];
+        int n = std::snprintf(buf, sizeof(buf), "[bridge] damage statuses:");
+        for (int i = 0; i < g_consts.damage_status_count && n < static_cast<int>(sizeof(buf)) - 8; ++i)
+            n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), " %d", g_consts.damage_status_ids[i]);
+        log_msg(buf);
+    }
 }
 
 uint64_t call_boma_u64(Ctx* c, uint64_t fn, uint64_t boma, uint64_t x1 = 0, float* out_f = nullptr) {
@@ -615,19 +634,13 @@ bool cstick_active(const PortAction& act) {
 }
 
 void effective_stick(const PortAction& act, float* sx, float* sy) {
-    if (cstick_active(act)) {
-        *sx = act.cstick_x;
-        *sy = act.cstick_y;
-    } else {
-        *sx = act.stick_x;
-        *sy = act.stick_y;
-    }
+    *sx = act.stick_x;
+    *sy = act.stick_y;
 }
 
 uint8_t effective_buttons(const PortAction& act) {
-    uint8_t b = act.buttons;
-    if (cstick_active(act)) b |= SSBU_BTN_ATTACK;
-    return b;
+    if (cstick_active(act)) return act.buttons | SSBU_BTN_ATTACK;
+    return act.buttons;
 }
 
 void read_ctrl_snapshot(uint64_t obj, ControllerSnapshot& cs) {
@@ -640,6 +653,21 @@ void read_ctrl_snapshot(uint64_t obj, ControllerSnapshot& cs) {
     cs.buttons = raw_to_logical_buttons(ld32(obj + 0x9c));
 }
 
+float read_work_float_direct(uint64_t boma, int32_t param) {
+    if (!boma || param < 0) return 0.0f;
+    uint64_t work = ld64(boma + 0x50);
+    if (!work) return 0.0f;
+    uint32_t id = static_cast<uint32_t>(param);
+    uint32_t grp = (id >> 24) & 0xFu;
+    uint64_t groups = ld64(work + 0x18);
+    if (!groups) return 0.0f;
+    uint64_t group = ld64(groups + 8ULL * grp);
+    if (!group) return 0.0f;
+    uint64_t arr = ld64(group + 0x10);
+    if (!arr) return 0.0f;
+    return ldf32(arr + 4ULL * (id & 0xFFFFFFu));
+}
+
 bool is_damage_status(int32_t status_id) {
     for (int i = 0; i < g_consts.damage_status_count; ++i) {
         if (g_consts.damage_status_ids[i] == status_id) return true;
@@ -648,31 +676,37 @@ bool is_damage_status(int32_t status_id) {
 }
 
 void read_fighter_state(Ctx* c, uint64_t boma, SlotTrack& pt) {
+    (void)c;
     FighterState& fs = pt.state;
     std::memset(&fs, 0, sizeof(fs));
-    fs.fighter_id = -1;
-    fs.entry_id = -1;
-
-    fs.entry_id = get_entry_id_for_boma(c, boma);
-    if (g_consts.fighter_kind >= 0 && g_sym.work_get_int) {
-        fs.fighter_id = static_cast<int32_t>(call_boma_u64(
+    fs.entry_id = pt.entry_id;
+    if (pt.fighter_id < 0 && g_consts.fighter_kind >= 0 && g_sym.work_get_int) {
+        pt.fighter_id = static_cast<int32_t>(call_boma_u64(
             c, g_sym.work_get_int, boma, static_cast<uint64_t>(g_consts.fighter_kind)));
     }
+    fs.fighter_id = pt.fighter_id;
+    fs.entry_id = pt.entry_id;
 
-    call_boma_u64(c, g_sym.pos_x, boma, 0, &fs.x);
-    call_boma_u64(c, g_sym.pos_y, boma, 0, &fs.y);
-    call_boma_u64(c, g_sym.damage, boma, 0, &fs.percent);
+    uint64_t posture = ld64(boma + 0x38);
+    if (posture) {
+        fs.x = ldf32(posture + 0x30);
+        fs.y = ldf32(posture + 0x34);
+        float lr = ldf32(posture + 0xac);
+        fs.facing = (lr < 0.0f) ? -1 : 1;
+    }
 
-    float lr = 1.0f;
-    call_boma_u64(c, g_sym.lr, boma, 0, &lr);
-    fs.facing = (lr < 0.0f) ? -1 : 1;
-
-    fs.status_id = static_cast<int32_t>(call_boma_u64(c, g_sym.status_kind, boma));
-
-    bool stopped = false;
+    uint64_t status = ld64(boma + 0x40);
     bool changing = false;
-    if (g_sym.stop_is_stop) stopped = (call_boma_u64(c, g_sym.stop_is_stop, boma) & 1u) != 0;
-    if (g_sym.status_is_changing) changing = (call_boma_u64(c, g_sym.status_is_changing, boma) & 1u) != 0;
+    if (status) {
+        fs.status_id = static_cast<int32_t>(ld32(status + 0x98));
+        int32_t sit = static_cast<int32_t>(ld32(status + 0xdc));
+        fs.situation_kind = static_cast<uint8_t>(sit & 0xFF);
+        fs.on_ground = (fs.situation_kind == kSituationGround) ? 1u : 0u;
+        changing = ld8(status + 0xf4) != 0;
+    }
+
+    uint64_t stop = ld64(boma + 0x90);
+    bool stopped = stop && ld8(stop + 0x3c) != 0;
     if (fs.status_id != pt.last_status || changing) {
         pt.last_status = fs.status_id;
         pt.status_frame = 0;
@@ -681,24 +715,16 @@ void read_fighter_state(Ctx* c, uint64_t boma, SlotTrack& pt) {
     }
     fs.status_frame = pt.status_frame;
 
-    call_boma_u64(c, g_sym.motion_frame, boma, 0, &fs.motion_frame);
+    uint64_t motion = ld64(boma + 0x88);
+    if (motion) fs.motion_frame = ldf32(motion + 0x70);
 
-    int32_t sit = static_cast<int32_t>(call_boma_u64(c, g_sym.situation_kind, boma));
-    fs.situation_kind = static_cast<uint8_t>(sit & 0xFF);
-    fs.on_ground = (fs.situation_kind == kSituationGround) ? 1u : 0u;
+    if (g_consts.shield_hp >= 0)
+        fs.shield_hp = sanitize_nonneg(read_work_float_direct(boma, g_consts.shield_hp));
 
-    if (g_sym.work_get_float) {
-        if (g_consts.shield_hp >= 0) {
-            call_boma_u64(c, g_sym.work_get_float, boma, static_cast<uint64_t>(g_consts.shield_hp), &fs.shield_hp);
-            fs.shield_hp = sanitize_nonneg(fs.shield_hp);
-        }
-        fs.hitstun_frames = 0.0f;
-        if (g_consts.hitstun_frames >= 0 && is_damage_status(fs.status_id)) {
-            float v = 0.0f;
-            call_boma_u64(c, g_sym.work_get_float, boma, static_cast<uint64_t>(g_consts.hitstun_frames), &v);
-            fs.hitstun_frames = sanitize_nonneg(v);
-        }
-    }
+    fs.hitstun_frames = 0.0f;
+    if (g_consts.hitstun_frames >= 0 && is_damage_status(fs.status_id))
+        fs.hitstun_frames = sanitize_nonneg(read_work_float_direct(boma, g_consts.hitstun_frames));
+
     fs.shieldstun_frames = 0.0f;
     if (g_sym.work_get_int && g_consts.shieldstun_frames >= 0 &&
         g_consts.guard_damage_status >= 0 && fs.status_id == g_consts.guard_damage_status) {
@@ -706,34 +732,64 @@ void read_fighter_state(Ctx* c, uint64_t boma, SlotTrack& pt) {
             c, g_sym.work_get_int, boma, static_cast<uint64_t>(g_consts.shieldstun_frames)));
         if (stun > 0) fs.shieldstun_frames = static_cast<float>(stun);
     }
+
     if (g_sym.work_get_int && g_consts.jump_count >= 0 && g_consts.jump_count_max >= 0) {
+        if (pt.jump_max < 0) {
+            int32_t max_j = static_cast<int32_t>(call_boma_u64(
+                c, g_sym.work_get_int, boma, static_cast<uint64_t>(g_consts.jump_count_max)));
+            pt.jump_max = max_j > 0 ? max_j : 0;
+        }
         int32_t used = static_cast<int32_t>(call_boma_u64(
             c, g_sym.work_get_int, boma, static_cast<uint64_t>(g_consts.jump_count)));
-        int32_t max_j = static_cast<int32_t>(call_boma_u64(
-            c, g_sym.work_get_int, boma, static_cast<uint64_t>(g_consts.jump_count_max)));
-        int32_t rem = max_j - used;
+        int32_t rem = pt.jump_max - used;
         fs.jumps_left = rem > 0 ? static_cast<uint8_t>(rem > 255 ? 255 : rem) : 0u;
     }
 
     fs.stocks = read_stocks_for_entry(get_fighter_manager(), fs.entry_id);
 
     fs.invulnerable = 0;
-    if (g_sym.hit_get_whole && g_consts.hit_invincible >= 0) {
-        uint32_t hs = static_cast<uint32_t>(call_boma_u64(c, g_sym.hit_get_whole, boma, 0));
-        if (hs == static_cast<uint32_t>(g_consts.hit_invincible) ||
-            (g_consts.hit_xlu >= 0 && hs == static_cast<uint32_t>(g_consts.hit_xlu))) {
-            fs.invulnerable = 1;
+    if (g_consts.hit_invincible >= 0) {
+        uint64_t hit = ld64(boma + 0xb0);
+        if (hit) {
+            uint64_t arr = ld64(hit + 0x60);
+            if (arr) {
+                uint32_t hs = ld32(arr + 0x1c);
+                if (hs == static_cast<uint32_t>(g_consts.hit_invincible) ||
+                    (g_consts.hit_xlu >= 0 && hs == static_cast<uint32_t>(g_consts.hit_xlu))) {
+                    fs.invulnerable = 1;
+                }
+            }
         }
     }
+
+    uint64_t dmg = ld64(boma + 0xa8);
+    if (dmg) {
+        uint64_t darr = ld64(dmg + 0x18);
+        if (darr) fs.percent = ldf32(darr);
+    }
+
     fs.is_offstage = 0; /* derived in src/encoding.py from stage bounds */
     fs.is_amiibo = 0;
 }
 
 void read_ctrl_and_flags(Ctx* c, uint64_t boma, uint64_t obj, FighterState& fs) {
+    (void)c; (void)boma;
     read_ctrl_snapshot(obj, fs.ctrl);
     for (uint32_t cat = 0; cat < SSBU_IPC_CMD_FLAG_CATS; ++cat) {
-        fs.cmd_flags[cat] = static_cast<uint32_t>(
-            call_boma_u64(c, g_sym.ctrl_cmd_flag_cat, boma, cat));
+        uint32_t out = 0;
+        if (obj) {
+            uint64_t off = static_cast<uint64_t>(cat) * 0x28ULL;
+            uint64_t count = ld64(obj + off + 0x570ULL);
+            uint64_t ptr = ld64(obj + off + 0x580ULL);
+            uint32_t mask = ld32(obj + off + 0x568ULL);
+            if (count && ptr) {
+                for (uint64_t i = 0; i < count && i < 32; ++i) {
+                    if ((mask & (1u << i)) && ld8(ptr + i) < 2)
+                        out |= 1u << i;
+                }
+            }
+        }
+        fs.cmd_flags[cat] = out;
     }
 }
 
@@ -746,6 +802,8 @@ void reset_match_tracking() {
         g_slots[i].last_status = -1;
         g_slots[i].status_frame = 0;
         g_slots[i].entry_id = -1;
+        g_slots[i].fighter_id = -1;
+        g_slots[i].jump_max = -1;
     }
     std::memset(&g_next_action, 0, sizeof(g_next_action));
     g_has_next_action = false;
@@ -778,22 +836,25 @@ void ensure_bomas(Ctx* c) {
 }
 
 uint8_t query_match_state_locked(Ctx* c) {
+    (void)c;
     uint64_t mgr = get_fighter_manager();
     if (!mgr) return SSBU_MATCH_MENU;
-    if (g_sym.fm_is_result && (call_boma_u64(c, g_sym.fm_is_result, mgr) & 1u)) {
-        return SSBU_MATCH_RESULTS;
-    }
-    if (g_sym.fm_is_ready_go && (call_boma_u64(c, g_sym.fm_is_ready_go, mgr) & 1u)) {
-        return SSBU_MATCH_IN_GAME;
-    }
+    uint64_t impl = ld64(mgr);
+    if (!impl) return SSBU_MATCH_COUNTDOWN;
+    if (ld8(impl + 0xe9) != 0) return SSBU_MATCH_RESULTS;
+    if (ld8(impl + 0xd2) != 0) return SSBU_MATCH_IN_GAME;
     return SSBU_MATCH_COUNTDOWN;
 }
 
 void prepare_frame(Ctx* c) {
-    uint64_t fresh[SSBU_IPC_NUM_PORTS];
-    for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i) fresh[i] = get_boma_for_entry(c, static_cast<int32_t>(i));
-
     uint8_t ms = query_match_state_locked(c);
+    bool need_fresh = !g_match_started || ms != SSBU_MATCH_IN_GAME ||
+                      !g_slots[0].boma || !g_slots[1].boma;
+    uint64_t fresh[SSBU_IPC_NUM_PORTS] = {g_slots[0].boma, g_slots[1].boma};
+    if (need_fresh) {
+        for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i)
+            fresh[i] = get_boma_for_entry(c, static_cast<int32_t>(i));
+    }
     bool boma_changed = false;
     for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i) {
         if (fresh[i] && g_slots[i].boma && fresh[i] != g_slots[i].boma) boma_changed = true;
@@ -808,12 +869,26 @@ void prepare_frame(Ctx* c) {
     }
     g_last_match_state = ms;
 
-    ensure_bomas(c);
+    if (need_fresh) {
+        for (int i = 0; i < static_cast<int>(SSBU_IPC_NUM_PORTS); ++i) {
+            uint64_t boma = fresh[i];
+            if (!boma) continue;
+            g_slots[i].boma = boma;
+            uint64_t obj = ld64(boma + kCtrlObjBomaOff);
+            g_slots[i].obj = obj;
+            g_slots[i].in_obj = obj ? ld64(obj + kCtrlInObjOff) : 0;
+            g_slots[i].input_p = obj ? ld64(obj + kCtrlPOff) : 0;
+            g_slots[i].entry_id = i;
+            g_slots[i].fighter_id = -1;
+            g_slots[i].jump_max = -1;
+        }
+    }
     uint32_t expected = SSBU_IPC_NUM_PORTS;
-    if (g_sym.fm_entry_count) {
-        uint64_t mgr = get_fighter_manager();
-        if (mgr) {
-            uint32_t cnt = static_cast<uint32_t>(call_boma_u64(c, g_sym.fm_entry_count, mgr));
+    uint64_t mgr = get_fighter_manager();
+    if (mgr) {
+        uint64_t impl = ld64(mgr);
+        if (impl) {
+            uint32_t cnt = ld32(impl + 0xa0);
             if (cnt >= 1 && cnt <= SSBU_IPC_NUM_PORTS) expected = cnt;
         }
     }
@@ -907,7 +982,7 @@ void exchange_ipc_frame(Ctx* c, bool refresh_state = true) {
 // ---------------------------------------------------------------------------
 // Input-source getter hooks (override applied before native flick/trigger update)
 // ---------------------------------------------------------------------------
-bool lookup_override_for_input(uint64_t in_obj, PortAction* out) {
+bool lookup_override_for_input(uint64_t in_obj, PortAction* out, bool* grounded = nullptr) {
     bool hit = false;
     AcquireSRWLockExclusive(&g_lock);
     if (g_has_next_action && in_obj) {
@@ -917,6 +992,7 @@ bool lookup_override_for_input(uint64_t in_obj, PortAction* out) {
                 if (act.mode == SSBU_CTRL_OVERRIDE) {
                     *out = act;
                     hit = true;
+                    if (grounded) *grounded = g_slots[i].state.on_ground != 0;
                 }
                 break;
             }
@@ -928,9 +1004,11 @@ bool lookup_override_for_input(uint64_t in_obj, PortAction* out) {
 
 void on_input_get_stick(Ctx* c, void*) {
     PortAction act;
-    if (lookup_override_for_input(c->x[0], &act)) {
+    bool grounded = false;
+    if (lookup_override_for_input(c->x[0], &act, &grounded)) {
         float sx, sy;
-        effective_stick(act, &sx, &sy);
+        if (grounded && cstick_active(act)) { sx = act.cstick_x; sy = act.cstick_y; }
+        else effective_stick(act, &sx, &sy);
         set_q0_floats(c, sx, sy, 0.0f, 0.0f);
         return;
     }
@@ -957,13 +1035,83 @@ void on_input_get_buttons(Ctx* c, void*) {
 
 void on_input_get_raw_stick(Ctx* c, void*) {
     PortAction act;
-    if (lookup_override_for_input(c->x[0], &act)) {
+    bool grounded = false;
+    if (lookup_override_for_input(c->x[0], &act, &grounded)) {
         float sx, sy;
-        effective_stick(act, &sx, &sy);
+        if (grounded && cstick_active(act)) { sx = act.cstick_x; sy = act.cstick_y; }
+        else effective_stick(act, &sx, &sy);
         set_q0_floats(c, sx, sy, 0.0f, 0.0f);
         return;
     }
     if (g_in_raw_orig) g_in_raw_orig(c);
+}
+
+void on_update_air_kind(Ctx* c, void*) {
+    uint64_t obj = c->x[0];
+    uint64_t p = obj ? ld64(obj + kCtrlPOff) : 0;
+    PortAction act;
+    bool hit = false;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_has_next_action && obj) {
+        for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i) {
+            if (g_slots[i].obj == obj) {
+                const PortAction& a = g_next_action.players[i];
+                if (a.mode == SSBU_CTRL_OVERRIDE && cstick_active(a)) {
+                    act = a;
+                    hit = true;
+                }
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    float oldx = 0.0f, oldy = 0.0f;
+    if (hit && p) {
+        oldx = ldf32(p + 0x10);
+        oldy = ldf32(p + 0x14);
+        stf32(p + 0x10, act.cstick_x);
+        stf32(p + 0x14, act.cstick_y);
+    }
+    if (g_air_kind_orig) g_air_kind_orig(c);
+    if (hit && p) {
+        stf32(p + 0x10, oldx);
+        stf32(p + 0x14, oldy);
+        if (env_flag_on("SSBU_BRIDGE_LOG_AIR")) {
+            char b[200];
+            std::snprintf(b, sizeof(b), "[bridge] airkind kind=%d ax=%.2f ay=%.2f main=%.2f %.2f sub=%.2f %.2f",
+                          obj ? ld32(obj + 0x624) : -1, obj ? ldf32(obj + 0x65c) : 0.f,
+                          obj ? ldf32(obj + 0x660) : 0.f, oldx, oldy,
+                          act.cstick_x, act.cstick_y);
+            log_msg(b);
+        }
+    }
+}
+
+void on_input_update(Ctx* c, void*) {
+    uint64_t p = c->x[0];
+    if (g_input_update_orig) g_input_update_orig(c);
+    if (!p) return;
+    bool hit = false;
+    float csx = 0.0f, csy = 0.0f;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_has_next_action) {
+        for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i) {
+            if (g_slots[i].input_p == p) {
+                const PortAction& act = g_next_action.players[i];
+                if (act.mode == SSBU_CTRL_OVERRIDE) {
+                    csx = act.cstick_x;
+                    csy = act.cstick_y;
+                    hit = true;
+                }
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (hit) {
+        stf32(p + 0x40, csx);
+        stf32(p + 0x44, csy);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -982,12 +1130,11 @@ void on_frame_line(Ctx* c, void* /*user*/) {
     }
 
     uint64_t obj = ld64(boma + kCtrlObjBomaOff);
-    int32_t slot = get_entry_id_for_boma(c, boma);
-    if (slot < 0 || slot >= static_cast<int32_t>(SSBU_IPC_NUM_PORTS)) {
-        for (int32_t i = 0; i < static_cast<int32_t>(SSBU_IPC_NUM_PORTS); ++i) {
-            if (g_slots[i].obj == obj) { slot = i; break; }
-        }
+    int32_t slot = -1;
+    for (int32_t i = 0; i < static_cast<int32_t>(SSBU_IPC_NUM_PORTS); ++i) {
+        if (g_slots[i].boma == boma || (obj && g_slots[i].obj == obj)) { slot = i; break; }
     }
+    if (slot < 0) slot = get_entry_id_for_boma(c, boma);
 
     if (slot >= 0 && slot < static_cast<int32_t>(SSBU_IPC_NUM_PORTS) &&
         g_state_captured && g_slots[slot].done_this_frame) {
@@ -1002,6 +1149,7 @@ void on_frame_line(Ctx* c, void* /*user*/) {
         pt.boma = boma;
         pt.obj = obj;
         pt.in_obj = obj ? ld64(obj + kCtrlInObjOff) : 0;
+        pt.input_p = obj ? ld64(obj + kCtrlPOff) : 0;
         pt.entry_id = slot;
         pt.seen_this_frame = true;
         read_ctrl_and_flags(c, pt.boma, pt.obj, pt.state);
@@ -1069,11 +1217,13 @@ extern "C" MOD_EXPORT void mod_init(const HookApi* api) {
     int sub_id = api->install(kInputGetSubAddr, on_input_get_sub, nullptr, &g_in_sub_orig);
     int btn_id = api->install(kInputGetBtnAddr, on_input_get_buttons, nullptr, &g_in_btn_orig);
     int raw_id = api->install(kInputGetRawAddr, on_input_get_raw_stick, nullptr, &g_in_raw_orig);
+    int update_id = api->install(kInputUpdateAddr, on_input_update, nullptr, &g_input_update_orig);
+    int airkind_id = api->install(kUpdateAirKindAddr, on_update_air_kind, nullptr, &g_air_kind_orig);
 
     char buf[420];
     std::snprintf(buf, sizeof(buf),
-                  "[bridge] initialized (worker=%u, pipe=%s, flags=0x%x, hooks frame=%d exec=%d end=%d stick=%d sub=%d btn=%d raw=%d)",
+                  "[bridge] initialized (worker=%u, pipe=%s, flags=0x%x, hooks frame=%d exec=%d end=%d stick=%d sub=%d btn=%d raw=%d update=%d air=%d)",
                   g_worker_id, g_pipe_name, g_base_flags, frame_id, exec_id, end_id,
-                  stick_id, sub_id, btn_id, raw_id);
+                  stick_id, sub_id, btn_id, raw_id, update_id, airkind_id);
     log_msg(buf);
 }

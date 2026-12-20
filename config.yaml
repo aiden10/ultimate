@@ -39,7 +39,8 @@ native:
   ipc_pipe_prefix: '\\.\pipe\ssbu_ipc_'
   save_template: ../OpenSmash-Ultimate/save
   shader_cache_template: ../OpenSmash-Ultimate/dump/shadercache
-  copy_shader_cache: true
+  copy_shader_cache: false
+  renderer: null
   headless: true
   fast_forward: true
   mute: true

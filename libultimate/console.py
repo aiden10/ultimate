@@ -8,14 +8,17 @@ import random
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Union
 
 from .controller import Controller, ControllerAction, make_action_packet
+from .save import complete_worker_save
 from .gamestate import (
     ActionFlags,
     ControlMode,
     GameState,
+    MatchState,
     IPC_STATE_MAGIC,
     NUM_PORTS,
     STATE_PACKET_SIZE,
@@ -96,9 +99,92 @@ DEFAULT_MENU_SEQUENCE = """@movie
 @fight
 """
 
+_FIRST_MENU_SEQUENCE = """@movie
+@draws:430-520/30
+30:A
+@until:400-3000/40:A/150
+300:A
+300:A
+300:A
+@until:2500-9000/30:A/300
+60:SUP/30 20:SLEFT/18 30:A
+90:PLUS
+100:A
+@fight
+"""
+
+_NEXT_MATCH_BLOCK = """@results:{prev}
+@until:38-50/30:A/45
+@draws:2500-9000/30
+60:SUP/30 20:SLEFT/18 30:A
+90:PLUS
+100:A
+@fight:{n}
+"""
+
+
+def default_multi_menu_sequence(n_matches: int) -> str:
+    """Menu sequence that plays `n_matches` debug-match-list matches in one process.
+
+    The first fight uses the verified boot path; every later fight closes the results screen,
+    waits for the loading screen, waits for character select, repeats the token/ready presses,
+    and waits for the next `fight:<n>` mark.
+    """
+    n = int(n_matches)
+    if n < 1:
+        raise ValueError("n_matches must be >= 1")
+    if n == 1:
+        return DEFAULT_MENU_SEQUENCE
+    parts = [_FIRST_MENU_SEQUENCE.rstrip()]
+    for k in range(2, n + 1):
+        parts.append(_NEXT_MATCH_BLOCK.format(prev=k - 1, n=k).rstrip())
+    return "\n".join(parts) + "\n"
+
 
 def default_menu_sequence() -> str:
     return DEFAULT_MENU_SEQUENCE
+
+
+@dataclass
+class MatchRecord:
+    match_id: int
+    first_packet_index: int
+    last_packet_index: int
+    packet_count: int = 0
+    first_frame: int = 0
+    last_frame: int = 0
+    min_frame: int = 0
+    max_frame: int = 0
+    frame_contiguous: bool = True
+    saw_results: bool = False
+    winner_port: int = -1
+    stage_id: int = 0
+    first_state: Optional[GameState] = None
+    last_state: Optional[GameState] = None
+
+
+def _format_match_entry(entry) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        return ",".join(f"{k}={v}" for k, v in entry.items())
+    raise TypeError(f"unsupported debug match entry: {type(entry)!r}")
+
+
+def _write_match_list(path: Path, matches: Iterable) -> int:
+    lines = [_format_match_entry(m) for m in matches]
+    lines = [ln for ln in lines if ln]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return len(lines)
+
+
+def _count_match_list(path: Path) -> int:
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    return sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
 
 
 def build_debug_match(p1: str, p2: str, *,
@@ -122,7 +208,7 @@ def build_debug_match(p1: str, p2: str, *,
     if p2_type is not None:
         if p2_type not in ("cpu", "human"):
             raise ValueError(f"p2_type must be 'cpu', 'human', or None, got {p2_type!r}")
-        parts.append(f"p2={p2_type}")
+        parts.append(f"p2type={p2_type}")
     any_cpu = p1_type == "cpu" or p2_type == "cpu"
     if any_cpu:
         parts.append(f"cpu={int(cpu)}")
@@ -176,6 +262,9 @@ class Console:
         self.frames_received = 0
         self.last_state: Optional[GameState] = None
         self.states: List[GameState] = []
+        self.expected_matches: Optional[int] = None
+        self.debug_match_list_path: Optional[Path] = None
+        self.inter_match_timeout: float = max(self.read_timeout, 120.0)
 
     # ---- named pipe -------------------------------------------------------
     def create_pipe(self) -> None:
@@ -290,15 +379,16 @@ class Console:
             sent += wrote.value
 
     # ---- filesystem / process launch -------------------------------------
-    def prepare_worker_dirs(self) -> None:
+    def prepare_worker_dirs(self, *, skip_shader_cache: bool = False) -> None:
         self.worker_root.mkdir(parents=True, exist_ok=True)
         worker_save = self.worker_root / "save"
         if not worker_save.exists() and self.save_template.exists():
             shutil.copytree(self.save_template, worker_save)
         elif not worker_save.exists():
             worker_save.mkdir(parents=True, exist_ok=True)
+        complete_worker_save(self.worker_root)
 
-        if self.copy_shader_cache:
+        if self.copy_shader_cache and not skip_shader_cache:
             worker_cache = self.worker_root / "shadercache"
             if not worker_cache.exists() and self.shader_cache_template.exists():
                 shutil.copytree(self.shader_cache_template, worker_cache)
@@ -316,6 +406,7 @@ class Console:
                   fast_forward: bool = True,
                   mute: bool = True,
                   debug_match: Optional[str] = None,
+                  debug_match_list: Optional[Union[str, Path]] = None,
                   seq: Optional[str] = None,
                   seq2: Optional[str] = None,
                   debug_end: Optional[Union[int, str]] = None,
@@ -340,10 +431,14 @@ class Console:
             "SSBU_DISPLAY": str((self.worker_root / "display.ini").resolve()),
             "SSBU_CONTROLLERS": str((self.worker_root / "controllers.ini").resolve()),
         })
+        if headless and renderer is None:
+            renderer = "null"
         if renderer:
             env["SSBU_RENDERER"] = renderer
         if debug_match is not None:
             env["SSBU_DEBUG_MATCH"] = debug_match
+        if debug_match_list is not None:
+            env["SSBU_DEBUG_MATCH_LIST"] = str(Path(debug_match_list).resolve())
         if seq is not None:
             env["SSBU_SEQ"] = seq
         if seq2 is not None:
@@ -362,6 +457,7 @@ class Console:
 
     def launch(self, *,
                debug_match: Optional[str] = None,
+               debug_match_list: Optional[Union[str, Path, Iterable]] = None,
                seq: Optional[str] = None,
                seq2: Optional[str] = None,
                debug_end: Optional[Union[int, str]] = None,
@@ -379,12 +475,27 @@ class Console:
             raise RuntimeError("Console already launched")
         if not self.exe.exists():
             raise FileNotFoundError(self.exe)
-        self.prepare_worker_dirs()
+        if renderer is None and headless:
+            renderer = "null"
+        self.prepare_worker_dirs(skip_shader_cache=(renderer == "null"))
+        list_path: Optional[Path] = None
+        if debug_match_list is not None:
+            if isinstance(debug_match_list, (str, Path)):
+                list_path = Path(debug_match_list)
+                self.expected_matches = _count_match_list(list_path)
+            else:
+                list_path = self.worker_root / "debug_match_list.txt"
+                self.expected_matches = _write_match_list(list_path, debug_match_list)
+            self.debug_match_list_path = list_path
+        else:
+            self.expected_matches = None
+            self.debug_match_list_path = None
         self.create_pipe()
         env = self.build_env(
             extra_env,
             headless=headless, fast_forward=fast_forward, mute=mute,
-            debug_match=debug_match, seq=seq, seq2=seq2, debug_end=debug_end,
+            debug_match=debug_match, debug_match_list=list_path,
+            seq=seq, seq2=seq2, debug_end=debug_end,
             deterministic=deterministic, fixed_seed=fixed_seed,
             normalize_amiibo=normalize_amiibo, skip_movies=skip_movies,
             renderer=renderer,
@@ -473,6 +584,185 @@ class Console:
                 self.terminate()
             self.close(terminate=False)
         return self.frames_received
+
+    def serve_matches(self,
+                      policy: Optional[Callable[[GameState], Union[None, Controller, ControllerAction, bytes, tuple]]] = None,
+                      *,
+                      matches: Optional[Iterable] = None,
+                      match_list: Optional[Union[str, Path]] = None,
+                      max_matches: Optional[int] = None,
+                      max_frames: Optional[int] = None,
+                      max_frames_per_match: Optional[int] = None,
+                      connect_timeout: Optional[float] = None,
+                      record_states: bool = False,
+                      shutdown_on_last_results: bool = True,
+                      inter_match_timeout: Optional[float] = None,
+                      on_match_start: Optional[Callable[[MatchRecord], None]] = None,
+                      on_match_end: Optional[Callable[[MatchRecord], None]] = None,
+                      seq: Optional[str] = None,
+                      launch_kwargs: Optional[dict] = None) -> List[MatchRecord]:
+        """Serve a multi-match run, grouping StatePackets by clean match_id boundaries.
+
+        If the Console has not been launched yet, it is launched first (using `matches` or
+        `match_list` as SSBU_DEBUG_MATCH_LIST and a generated multi-match menu sequence when no
+        sequence is given). Returns one MatchRecord per match_id observed.
+        """
+        if self._proc is None:
+            kw = dict(launch_kwargs or {})
+            entries = None
+            list_arg = None
+            if match_list is not None:
+                list_arg = Path(match_list)
+                expected = _count_match_list(list_arg)
+            elif matches is not None:
+                if isinstance(matches, (str, Path)):
+                    list_arg = Path(matches)
+                    expected = _count_match_list(list_arg)
+                else:
+                    entries = list(matches)
+                    expected = len(entries)
+                    list_arg = entries
+            else:
+                expected = None
+            if list_arg is not None:
+                kw["debug_match_list"] = list_arg
+            if seq is not None:
+                kw["seq"] = seq
+            elif "seq" not in kw or kw.get("seq") is None:
+                n_for_seq = max_matches if max_matches is not None else (expected or 1)
+                if max_matches is not None and expected:
+                    n_for_seq = min(max_matches, expected)
+                kw["seq"] = default_multi_menu_sequence(max(n_for_seq, 1))
+            self.launch(**kw)
+        target = max_matches if max_matches is not None else self.expected_matches
+        if target is None and self.debug_match_list_path is not None:
+            target = _count_match_list(self.debug_match_list_path)
+        if max_matches is not None and self.expected_matches is not None:
+            target = min(max_matches, self.expected_matches)
+        menu_timeout = (self.inter_match_timeout if inter_match_timeout is None
+                        else float(inter_match_timeout))
+
+        records: List[MatchRecord] = []
+        current: Optional[MatchRecord] = None
+        shutdown_sent = False
+        failed = False
+        stop = False
+
+        def finalize(rec: Optional[MatchRecord]) -> None:
+            if rec is None:
+                return
+            records.append(rec)
+            if on_match_end is not None:
+                on_match_end(rec)
+
+        self.connect(connect_timeout)
+        try:
+            while not stop:
+                timeout = self.read_timeout
+                if current is not None and current.saw_results:
+                    timeout = menu_timeout
+                raw = self._read_exact(STATE_PACKET_SIZE, timeout=timeout)
+                if raw is None or len(raw) != STATE_PACKET_SIZE:
+                    break
+                state = unpack_state_packet(raw)
+                self.frames_received += 1
+                self.last_state = state
+                if record_states:
+                    self.states.append(state)
+
+                if current is None or state.match_id != current.match_id:
+                    finalize(current)
+                    current = MatchRecord(
+                        match_id=state.match_id,
+                        first_packet_index=self.frames_received,
+                        last_packet_index=self.frames_received,
+                        packet_count=0,
+                        first_frame=state.frame,
+                        last_frame=state.frame,
+                        min_frame=state.frame,
+                        max_frame=state.frame,
+                        frame_contiguous=True,
+                        stage_id=state.stage_id,
+                        first_state=state,
+                        last_state=state,
+                    )
+                    if on_match_start is not None:
+                        on_match_start(current)
+                else:
+                    if state.frame != current.last_frame + 1 and state.frame != current.last_frame:
+                        current.frame_contiguous = False
+                    current.last_frame = state.frame
+                    current.min_frame = min(current.min_frame, state.frame)
+                    current.max_frame = max(current.max_frame, state.frame)
+                    current.last_state = state
+                    if state.stage_id:
+                        current.stage_id = state.stage_id
+                current.packet_count += 1
+                current.last_packet_index = self.frames_received
+                if state.match_state == MatchState.RESULTS:
+                    current.saw_results = True
+                    current.winner_port = state.winner_port
+                    if state.stage_id:
+                        current.stage_id = state.stage_id
+
+                action_obj: Union[None, Controller, ControllerAction, bytes] = None
+                extra_flags = 0
+                if policy is not None:
+                    action_obj = policy(state)
+                    if isinstance(action_obj, tuple):
+                        action_obj, extra_flags = action_obj[0], int(action_obj[1])
+
+                flags = int(extra_flags)
+                policy_shutdown = bool(flags & int(ActionFlags.SHUTDOWN))
+                max_reached = (max_frames is not None and self.frames_received >= max_frames)
+                per_match_reached = (max_frames_per_match is not None and
+                                     current.packet_count >= max_frames_per_match)
+                auto_shutdown = False
+                if (shutdown_on_last_results and target is not None and
+                        state.match_state == MatchState.RESULTS and
+                        len(records) + 1 >= target):
+                    auto_shutdown = True
+                send_shutdown = policy_shutdown or max_reached or per_match_reached or auto_shutdown
+                if send_shutdown:
+                    flags |= int(ActionFlags.SHUTDOWN)
+
+                if action_obj is None:
+                    action = Controller.passthrough_packet(state.frame, flags)
+                elif isinstance(action_obj, bytes):
+                    if len(action_obj) != ACTION_PACKET_SIZE:
+                        raise ValueError(f"policy returned {len(action_obj)} bytes, expected {ACTION_PACKET_SIZE}")
+                    if flags:
+                        ctrl = Controller.from_bytes(action_obj)
+                        action = ctrl.to_bytes(state.frame, flags)
+                    else:
+                        action = action_obj
+                elif isinstance(action_obj, ControllerAction):
+                    action = make_action_packet(state.frame, action_obj, None, flags)
+                elif isinstance(action_obj, Controller):
+                    action = action_obj.to_bytes(state.frame, flags)
+                else:
+                    raise TypeError(f"unsupported policy result: {type(action_obj)!r}")
+                self._write_all(action)
+                if send_shutdown:
+                    shutdown_sent = True
+                    stop = True
+            finalize(current)
+        except Exception:
+            failed = True
+            raise
+        finally:
+            if shutdown_sent:
+                if self._proc is not None and self._proc.poll() is None:
+                    try:
+                        self._proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        self.terminate()
+            elif failed and self._proc is not None and self._proc.poll() is None:
+                self.terminate()
+            elif self._proc is not None and self._proc.poll() is None:
+                self.terminate()
+            self.close(terminate=False)
+        return records
 
     def wait(self, timeout: Optional[float] = None) -> int:
         if self._proc is None:

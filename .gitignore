@@ -1,0 +1,25 @@
+# Build artifacts
+mods/*.dll
+mods/*.lib
+mods/*.exp
+mods/*.obj
+mods/*.pdb
+native_bridge/*.obj
+native_bridge/*.pdb
+
+# Data & model artifacts
+data/
+checkpoints/
+state/
+logs/
+*.npz
+*.pt
+*.pth
+*.log
+*.tmp
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/

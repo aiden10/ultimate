@@ -1,0 +1,82 @@
+"""Verification tests for the probed src/constants.py table."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+AI_ROOT = Path(__file__).resolve().parent.parent
+if str(AI_ROOT) not in sys.path:
+    sys.path.insert(0, str(AI_ROOT))
+
+from libultimate.gamestate import Stage, STAGE_ID_MAP  # noqa: E402
+from src.constants import (  # noqa: E402
+    FIGHTER_ID_TO_NAME, FIGHTER_NAME_TO_ID, LEGAL_STAGES, STAGE_ALIASES,
+    compute_is_offstage, get_stage_bounds, resolve_stage,
+)
+
+
+class ConstantsTest(unittest.TestCase):
+    def test_legal_stages_complete(self):
+        expected = {"battle_field", "battle_field_s", "end", "poke_stadium2", "animal_village"}
+        self.assertEqual(set(LEGAL_STAGES), expected)
+        self.assertEqual(len(FIGHTER_ID_TO_NAME), len(FIGHTER_NAME_TO_ID))
+
+    def test_stage_ids_match_bridge(self):
+        for name, bounds in LEGAL_STAGES.items():
+            self.assertIn(name, STAGE_ID_MAP)
+            self.assertEqual(bounds["stage_id"], STAGE_ID_MAP[name])
+        self.assertEqual(STAGE_ID_MAP["battle_field"], int(Stage.BATTLEFIELD))
+        self.assertEqual(STAGE_ID_MAP["end"], int(Stage.FINAL_DESTINATION))
+        self.assertEqual(STAGE_ID_MAP["animal_village"], int(Stage.SMASHVILLE))
+        self.assertEqual(STAGE_ID_MAP["poke_stadium2"], int(Stage.POKEMON_STADIUM_2))
+        self.assertEqual(STAGE_ID_MAP["battle_field_s"], int(Stage.SMALL_BATTLEFIELD))
+
+    def test_stage_bounds_geometry(self):
+        for name, b in LEGAL_STAGES.items():
+            self.assertLess(b["left_edge"], 0.0, name)
+            self.assertGreater(b["right_edge"], 0.0, name)
+            self.assertLessEqual(abs(b["left_edge"]), abs(b["right_edge"]) + 5, name)
+            self.assertLess(b["left_blast"], b["left_edge"], name)
+            self.assertGreater(b["right_blast"], b["right_edge"], name)
+            self.assertGreater(b["top_blast"], 20.0, name)
+            self.assertLess(b["bottom_blast"], 0.0, name)
+            self.assertEqual(len(b["camera_range"]), 4)
+            self.assertEqual(len(b["blastzones"]), 4)
+            self.assertEqual(b["blastzones"], [b["left_blast"], b["right_blast"], b["top_blast"], b["bottom_blast"]])
+
+    def test_fighter_ids(self):
+        for name, expected in {"mario": 0, "fox": 7, "captain": 11, "lucina": 22, "wolf": 47}.items():
+            self.assertEqual(FIGHTER_NAME_TO_ID[name], expected)
+            self.assertEqual(FIGHTER_ID_TO_NAME[expected], name)
+        for required in ("mario", "fox", "lucina", "wolf", "captain"):
+            self.assertIn(required, FIGHTER_NAME_TO_ID)
+        self.assertGreaterEqual(len(FIGHTER_NAME_TO_ID), 70)
+
+    def test_aliases_and_resolution(self):
+        self.assertEqual(resolve_stage("battlefield"), "battle_field")
+        self.assertEqual(resolve_stage("final_destination"), "end")
+        self.assertEqual(resolve_stage("smashville"), "animal_village")
+        self.assertEqual(resolve_stage("ps2"), "poke_stadium2")
+        self.assertEqual(resolve_stage(int(Stage.FINAL_DESTINATION)), "end")
+        self.assertEqual(resolve_stage(Stage.BATTLEFIELD), "battle_field")
+        self.assertEqual(get_stage_bounds("fd")["stage_id"], 3)
+
+    def test_offstage_rule(self):
+        for name, b in LEGAL_STAGES.items():
+            self.assertFalse(compute_is_offstage(0.0, 0.0, name, True), name)
+            self.assertFalse(compute_is_offstage(0.0, 30.0, name, False), name)
+            self.assertTrue(compute_is_offstage(b["left_edge"] - 1.0, 20.0, name, False), name)
+            self.assertTrue(compute_is_offstage(b["right_edge"] + 1.0, 20.0, name, False), name)
+            self.assertTrue(compute_is_offstage(0.0, -10.0, name, False), name)
+            # grounded overrides horizontal position (e.g. ledge/wall animations)
+            self.assertFalse(compute_is_offstage(b["right_edge"] + 5.0, 0.0, name, True), name)
+        class P:
+            x = 90.0
+            y = 5.0
+            on_ground = 0
+        self.assertTrue(compute_is_offstage(P(), "end"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
