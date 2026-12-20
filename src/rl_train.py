@@ -73,11 +73,14 @@ class PFSPPool:
         tmp.write_text(json.dumps({"entries": self.entries}, indent=2), encoding="utf-8")
         os.replace(tmp, self.pool_json)
 
-    def add_snapshot(self, src_ckpt: Path, update: int) -> Path:
+    def add_snapshot(self, src_ckpt: Path, update: int, *, tag: str = "") -> Path:
         self.pool_dir.mkdir(parents=True, exist_ok=True)
-        dst = self.pool_dir / f"snap_upd{update:04d}.pt"
+        suffix = f"{tag}_" if tag else ""
+        dst = self.pool_dir / f"snap_{suffix}upd{update:04d}.pt"
+        if dst.exists():
+            dst = self.pool_dir / f"snap_{suffix}upd{update:04d}_{int(time.time())}.pt"
         shutil.copy2(src_ckpt, dst)
-        self.entries.append({"path": str(dst.resolve()), "update": int(update), "wins": 0, "games": 0})
+        self.entries.append({"path": str(dst.resolve()), "update": int(update), "tag": tag, "wins": 0, "games": 0})
         while len(self.entries) > self.max_checkpoints:
             old = self.entries.pop(0)
             try:
@@ -369,10 +372,19 @@ def _build_rollout_specs(
     n = int(args.matches_per_update)
     sp_frac = curr.selfplay_fraction(float(args.selfplay_frac)) if (args.enable_selfplay and len(pool.entries) > 0) else 0.0
     n_sp = int(round(n * sp_frac)) if sp_frac > 0.0 else 0
+    mixed_levels = [int(x.strip()) for x in str(getattr(args, "cpu_levels", "") or "").split(",") if x.strip()]
     specs: List[MatchSpec] = []
+    cpu_slot = 0
     for i in range(n):
         use_sp = i < n_sp
         opp_ckpt = pool.sample(latest_ckpt, rng) if use_sp else None
+        if use_sp:
+            lv = curr.cpu_level
+        elif mixed_levels:
+            lv = mixed_levels[cpu_slot % len(mixed_levels)]
+            cpu_slot += 1
+        else:
+            lv = curr.cpu_level
         specs.append(MatchSpec(
             worker_id=int(args.worker_base_id) + (i % int(args.workers)),
             fighter=args.fighter,
@@ -380,7 +392,7 @@ def _build_rollout_specs(
             stage=rng.choice(stages),
             opponent_type="selfplay" if use_sp else "cpu",
             opponent_ckpt=opp_ckpt,
-            cpu_level=curr.cpu_level,
+            cpu_level=lv,
             stock=int(args.stock),
             time_minutes=int(args.time_minutes),
             seed=int(args.seed_base) + update * 100 + i,
@@ -548,11 +560,15 @@ def train_rl(args) -> None:
         avg_fps = float(np.mean([s["fps"] for s in ep_stats]))
         elapsed = time.monotonic() - t0
 
-        promoted, newly_sat = curr.step_update()
-        if promoted:
-            print(f"[rl] CURRICULUM PROMOTED -> Lv.{curr.cpu_level} CPU", flush=True)
-        if newly_sat:
-            print(f"[rl] Lv.9 CPU SATURATED (>=95% over 20 updates) -> rebalancing slots to PFSP self-play", flush=True)
+        mixed_levels_active = bool(str(getattr(args, "cpu_levels", "") or "").strip())
+        if mixed_levels_active:
+            promoted, newly_sat = False, False
+        else:
+            promoted, newly_sat = curr.step_update()
+            if promoted:
+                print(f"[rl] CURRICULUM PROMOTED -> Lv.{curr.cpu_level} CPU", flush=True)
+            if newly_sat:
+                print(f"[rl] Lv.9 CPU SATURATED (>=95% over 20 updates) -> rebalancing slots to PFSP self-play", flush=True)
 
         row = {
             "update": upd,
@@ -609,7 +625,7 @@ def train_rl(args) -> None:
             print(f"[rl] opp_stats@{upd:03d}: {summary}", flush=True)
 
         if args.snapshot_every > 0 and upd % int(args.snapshot_every) == 0:
-            pool.add_snapshot(latest_path, upd)
+            pool.add_snapshot(latest_path, upd, tag=str(getattr(args, "run_tag", "") or ""))
 
         if args.refresh_anchor_every > 0 and upd % int(args.refresh_anchor_every) == 0:
             anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
@@ -640,6 +656,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--worker-base-id", type=int, default=100)
     ap.add_argument("--matches-per-update", type=int, default=4)
     ap.add_argument("--start-cpu-level", type=int, default=5)
+    ap.add_argument("--cpu-levels", default="", help="optional comma-separated mixed CPU levels (e.g. '7,9')")
+    ap.add_argument("--run-tag", default="", help="optional tag prefix for PFSP snapshot filenames")
     ap.add_argument("--enable-selfplay", action="store_true")
     ap.add_argument("--selfplay-frac", type=float, default=0.25)
     ap.add_argument("--max-pool-size", type=int, default=12)
