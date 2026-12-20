@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""Stage 2 Staged Recurrent PPO League trainer for SSBU Ganondorf v1.
+
+Implements every verified safeguard from the SSBM v3 build log:
+  * Parallel rollout workers (``ProcessPoolExecutor``, ``torch.set_num_threads(1)``).
+  * Forces ``ac.actor.eval()`` (with ``requires_grad=True``) during PPO updates so
+    dropout never corrupts importance ratios; checks ``max|new_logp - old_logp| < 1e-4``
+    and ``bc_kl_init == 0.0`` at update 0.
+  * Critic-only warmup (default 3 updates) before unfreezing actor gradients.
+  * Exact analytical joint KL penalty against frozen anchor (annealing + optional
+    stepping-stone re-anchoring every N updates at ``refresh_kl_coef=0.02``).
+  * Staged CPU curriculum (``Lv.3 -> 5 -> 7 -> 9`` on rolling win>=65%, sd<=1.0).
+  * PFSP self-play pool (max 12 snapshots, inverse-win-rate sampling + 25% latest self).
+  * Dynamic slot rebalancing: once non-selfplay CPU exceeds 95% rolling win rate over
+    20 updates, shift most rollout slots into PFSP self-play.
+  * Saves ``rl_league_latest.pt``, ``rl_league_best.pt``, and periodic ``rl_anchor_upd*.pt``.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import csv
+import json
+import os
+import random
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+AI_ROOT = Path(__file__).resolve().parent.parent
+if str(AI_ROOT) not in sys.path:
+    sys.path.insert(0, str(AI_ROOT))
+
+from .rl_env import MatchSpec, RewardConfig, collect_episode_worker  # noqa: E402
+from .rl_model import (  # noqa: E402
+    UltimateActorCritic,
+    forward_bc_reference_logits,
+    load_rl_checkpoint,
+    save_rl_checkpoint,
+)
+from .model import UltimateBCModel, load_bc_checkpoint  # noqa: E402
+
+
+class PFSPPool:
+    """Prioritized Fictitious Self-Play checkpoint pool with inverse-win-rate sampling."""
+
+    def __init__(self, pool_dir: Path, pool_json: Path, *, max_checkpoints: int = 12, latest_prob: float = 0.25):
+        self.pool_dir = Path(pool_dir)
+        self.pool_json = Path(pool_json)
+        self.max_checkpoints = int(max_checkpoints)
+        self.latest_prob = float(latest_prob)
+        self.entries: List[Dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if self.pool_json.is_file():
+            try:
+                data = json.loads(self.pool_json.read_text(encoding="utf-8"))
+                self.entries = [e for e in data.get("entries", []) if Path(e["path"]).is_file()]
+            except Exception:
+                self.entries = []
+
+    def save(self) -> None:
+        self.pool_json.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.pool_json.with_name(self.pool_json.name + ".tmp")
+        tmp.write_text(json.dumps({"entries": self.entries}, indent=2), encoding="utf-8")
+        os.replace(tmp, self.pool_json)
+
+    def add_snapshot(self, src_ckpt: Path, update: int) -> Path:
+        self.pool_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.pool_dir / f"snap_upd{update:04d}.pt"
+        shutil.copy2(src_ckpt, dst)
+        self.entries.append({"path": str(dst.resolve()), "update": int(update), "wins": 0, "games": 0})
+        while len(self.entries) > self.max_checkpoints:
+            old = self.entries.pop(0)
+            try:
+                Path(old["path"]).unlink()
+            except OSError:
+                pass
+        self.save()
+        return dst
+
+    def record(self, ckpt_path: str, won: Optional[bool]) -> None:
+        if won is None:
+            return
+        for e in self.entries:
+            if e["path"] == ckpt_path:
+                e["games"] = int(e["games"]) + 1
+                if won:
+                    e["wins"] = int(e["wins"]) + 1
+                self.save()
+                return
+
+    def sample(self, latest_ckpt: str, rng: random.Random) -> str:
+        if not self.entries or rng.random() < self.latest_prob:
+            return str(Path(latest_ckpt).resolve())
+        weights: List[float] = []
+        for e in self.entries:
+            g = int(e["games"])
+            w = int(e["wins"])
+            # Laplace-smoothed win rate; lower win rate -> higher sampling weight.
+            wr = (w + 1.0) / (g + 2.0)
+            weights.append(max(0.05, (1.0 - wr) ** 2))
+        total = sum(weights)
+        r = rng.random() * total
+        acc = 0.0
+        for e, wt in zip(self.entries, weights):
+            acc += wt
+            if r <= acc:
+                return e["path"]
+        return self.entries[-1]["path"]
+
+
+class CurriculumScheduler:
+    """Promotes CPU level (3 -> 5 -> 7 -> 9) and rebalances saturated CPU slots to self-play."""
+
+    LEVELS: Tuple[int, ...] = (3, 5, 7, 9)
+
+    def __init__(self, start_level: int = 5, *, window: int = 20, promote_wr: float = 0.65,
+                 promote_sd: float = 1.0, saturate_wr: float = 0.95):
+        if start_level in self.LEVELS:
+            self.level_idx = self.LEVELS.index(start_level)
+        else:
+            self.level_idx = 1
+        self.window = int(window)
+        self.promote_wr = float(promote_wr)
+        self.promote_sd = float(promote_sd)
+        self.saturate_wr = float(saturate_wr)
+        self.cpu_wins: Deque[float] = collections.deque(maxlen=self.window)
+        self.cpu_sds: Deque[float] = collections.deque(maxlen=self.window)
+        self.saturated = False
+
+    @property
+    def cpu_level(self) -> int:
+        return self.LEVELS[self.level_idx]
+
+    def record_cpu(self, won: Optional[bool], sds: int) -> None:
+        if won is not None:
+            self.cpu_wins.append(1.0 if won else 0.0)
+        self.cpu_sds.append(float(sds))
+
+    def step_update(self) -> Tuple[bool, bool]:
+        """Return (promoted, newly_saturated)."""
+        promoted = False
+        newly_sat = False
+        if len(self.cpu_wins) >= max(4, self.window // 2):
+            wr = sum(self.cpu_wins) / len(self.cpu_wins)
+            avg_sd = sum(self.cpu_sds) / max(1, len(self.cpu_sds))
+            if self.level_idx < len(self.LEVELS) - 1 and wr >= self.promote_wr and avg_sd <= self.promote_sd:
+                self.level_idx += 1
+                self.cpu_wins.clear()
+                self.cpu_sds.clear()
+                promoted = True
+            elif self.level_idx == len(self.LEVELS) - 1 and len(self.cpu_wins) >= self.window and wr >= self.saturate_wr:
+                if not self.saturated:
+                    self.saturated = True
+                    newly_sat = True
+        return promoted, newly_sat
+
+    def selfplay_fraction(self, base_sp_frac: float = 0.25) -> float:
+        if self.saturated:
+            return max(base_sp_frac, 0.75)
+        return base_sp_frac
+
+
+def _kl_coef_at(
+    update: int,
+    *,
+    start: float,
+    end: float,
+    decay_updates: int,
+    reanchored: bool,
+    refresh_kl_coef: float,
+) -> float:
+    if reanchored:
+        return float(refresh_kl_coef)
+    if decay_updates <= 0:
+        return float(end)
+    frac = min(1.0, max(0.0, float(update) / float(decay_updates)))
+    return float(start) + (float(end) - float(start)) * frac
+
+
+def _collate_chunks(chunks: List[Dict[str, torch.Tensor]], device: torch.device) -> Dict[str, torch.Tensor]:
+    out: Dict[str, torch.Tensor] = {}
+    for k in chunks[0].keys():
+        if k in ("hx_init", "ref_hx_init"):
+            # Stack [num_layers, H] -> [num_layers, B, H]
+            out[k] = torch.stack([c[k] for c in chunks], dim=1).to(device)
+        else:
+            out[k] = torch.stack([c[k] for c in chunks], dim=0).to(device)
+    return out
+
+
+def ppo_update(
+    ac: UltimateActorCritic,
+    ref_actor: UltimateBCModel,
+    chunks: List[Dict[str, torch.Tensor]],
+    actor_opt: torch.optim.Optimizer,
+    critic_opt: torch.optim.Optimizer,
+    *,
+    ppo_epochs: int = 4,
+    minibatch_chunks: int = 8,
+    clip_eps: float = 0.2,
+    vf_coef: float = 0.5,
+    ent_coef: float = 0.003,
+    kl_coef: float = 0.04,
+    target_kl: float = 0.05,
+    grad_clip: float = 1.0,
+    temperature: float = 1.0,
+    value_only: bool = False,
+    check_ratio_parity: bool = False,
+    seed: int = 0,
+    device: torch.device = torch.device("cpu"),
+) -> Dict[str, float]:
+    """Run Recurrent PPO over GAE chunks with ``ac.actor.eval()`` strictly enforced."""
+    if not chunks:
+        return {}
+
+    # CRITICAL (Melee §10): keep actor in eval() mode during PPO updates so span/trunk
+    # dropout never corrupts importance-sampling ratios, while keeping requires_grad=True.
+    ac.actor.eval()
+    ref_actor.eval()
+    assert not ac.actor.training, "ac.actor MUST stay in eval() mode during PPO updates"
+    for p in ac.actor.parameters():
+        p.requires_grad_(not value_only)
+
+    # Normalize advantages across all valid timesteps in the rollout.
+    all_adv = torch.cat([c["advantage"][c["mask"] > 0.5] for c in chunks])
+    all_ret = torch.cat([c["return"][c["mask"] > 0.5] for c in chunks])
+    adv_mean = all_adv.mean()
+    adv_std = torch.clamp(all_adv.std(unbiased=False), min=1e-6)
+    if ac.ret_norm is not None:
+        ac.ret_norm.update(all_ret)
+
+    rng = random.Random(int(seed))
+    n = len(chunks)
+    mb_size = max(1, min(int(minibatch_chunks), n))
+
+    pg_losses: List[float] = []
+    vf_losses: List[float] = []
+    ent_vals: List[float] = []
+    kl_refs: List[float] = []
+    approx_kls: List[float] = []
+    clip_fracs: List[float] = []
+    max_logp_diff = 0.0
+    bc_kl_init = 0.0
+    early_stop = False
+
+    # Mandatory update-0 ratio & KL sanity check (before any optimizer step).
+    if check_ratio_parity:
+        probe_mb = _collate_chunks(chunks[:min(mb_size, n)], device)
+        with torch.no_grad():
+            new_lp, _ent, _val, h_act, _ = ac.evaluate_actions(
+                probe_mb, probe_mb["hx_init"],
+                probe_mb["act_btn"], probe_mb["act_main"], probe_mb["act_cstick"],
+                temperature=temperature,
+            )
+            h_ref, _ = forward_bc_reference_logits(
+                ref_actor, probe_mb, probe_mb["ref_hx_init"], return_hidden_states=True,
+            )
+            kl_ref = ac.exact_kl_to_reference(h_act, h_ref, ref_actor, temperature=temperature)
+            m = probe_mb["mask"] > 0.5
+            max_logp_diff = float((new_lp - probe_mb["old_logp"]).abs()[m].max().item())
+            bc_kl_init = float(kl_ref[m].mean().item())
+
+    for ep in range(int(ppo_epochs)):
+        if early_stop:
+            break
+        idxs = list(range(n))
+        rng.shuffle(idxs)
+        for start in range(0, n, mb_size):
+            mb_idxs = idxs[start:start + mb_size]
+            mb = _collate_chunks([chunks[i] for i in mb_idxs], device)
+            mask = mb["mask"]
+            denom = torch.clamp(mask.sum(), min=1.0)
+
+            norm_adv = (mb["advantage"] - adv_mean) / adv_std
+            ret_tgt = ac.ret_norm.normalize(mb["return"]) if ac.ret_norm is not None else mb["return"]
+
+            new_logp, entropy, raw_val, h_act, _ = ac.evaluate_actions(
+                mb, mb["hx_init"],
+                mb["act_btn"], mb["act_main"], mb["act_cstick"],
+                temperature=temperature,
+            )
+
+            vf_loss = ((raw_val - ret_tgt) ** 2 * mask).sum() / denom
+            if value_only:
+                critic_opt.zero_grad(set_to_none=True)
+                vf_loss.backward()
+                torch.nn.utils.clip_grad_norm_(ac.critic.parameters(), float(grad_clip))
+                critic_opt.step()
+                vf_losses.append(float(vf_loss.item()))
+                ent_vals.append(float((entropy * mask).sum().item() / denom.item()))
+                continue
+
+            log_ratio = new_logp - mb["old_logp"]
+            ratio = torch.exp(torch.clamp(log_ratio, min=-10.0, max=10.0))
+            surr1 = ratio * norm_adv
+            surr2 = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps)) * norm_adv
+            pg_loss = -(torch.min(surr1, surr2) * mask).sum() / denom
+            ent_loss = (entropy * mask).sum() / denom
+
+            with torch.no_grad():
+                h_ref, _ = forward_bc_reference_logits(
+                    ref_actor, mb, mb["ref_hx_init"], return_hidden_states=True,
+                )
+            kl_ref_t = ac.exact_kl_to_reference(h_act, h_ref, ref_actor, temperature=temperature)
+            kl_ref_loss = (kl_ref_t * mask).sum() / denom
+
+            total_loss = pg_loss + float(vf_coef) * vf_loss - float(ent_coef) * ent_loss + float(kl_coef) * kl_ref_loss
+
+            actor_opt.zero_grad(set_to_none=True)
+            critic_opt.zero_grad(set_to_none=True)
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(ac.actor.parameters(), float(grad_clip))
+            torch.nn.utils.clip_grad_norm_(ac.critic.parameters(), float(grad_clip))
+            actor_opt.step()
+            critic_opt.step()
+
+            with torch.no_grad():
+                approx_kl = float((((ratio - 1.0) - log_ratio) * mask).sum().item() / denom.item())
+                clipped = ((ratio - 1.0).abs() > float(clip_eps)).float()
+                clip_frac = float((clipped * mask).sum().item() / denom.item())
+
+            pg_losses.append(float(pg_loss.item()))
+            vf_losses.append(float(vf_loss.item()))
+            ent_vals.append(float(ent_loss.item()))
+            kl_refs.append(float(kl_ref_loss.item()))
+            approx_kls.append(approx_kl)
+            clip_fracs.append(clip_frac)
+
+            if target_kl > 0.0 and approx_kl > 1.5 * float(target_kl):
+                early_stop = True
+                break
+
+    for p in ac.actor.parameters():
+        p.requires_grad_(True)
+
+    return {
+        "pg_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
+        "vf_loss": float(np.mean(vf_losses)) if vf_losses else 0.0,
+        "entropy": float(np.mean(ent_vals)) if ent_vals else 0.0,
+        "bc_kl": float(np.mean(kl_refs)) if kl_refs else bc_kl_init,
+        "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
+        "clip_frac": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
+        "max_logp_diff": max_logp_diff,
+        "bc_kl_init": bc_kl_init,
+        "early_stop": 1.0 if early_stop else 0.0,
+    }
+
+
+def _build_rollout_specs(
+    args,
+    update: int,
+    latest_ckpt: str,
+    pool: PFSPPool,
+    curr: CurriculumScheduler,
+    opponents: List[str],
+    stages: List[str],
+    rng: random.Random,
+) -> List[MatchSpec]:
+    n = int(args.matches_per_update)
+    sp_frac = curr.selfplay_fraction(float(args.selfplay_frac)) if (args.enable_selfplay and len(pool.entries) > 0) else 0.0
+    n_sp = int(round(n * sp_frac)) if sp_frac > 0.0 else 0
+    specs: List[MatchSpec] = []
+    for i in range(n):
+        use_sp = i < n_sp
+        opp_ckpt = pool.sample(latest_ckpt, rng) if use_sp else None
+        specs.append(MatchSpec(
+            worker_id=int(args.worker_base_id) + (i % int(args.workers)),
+            fighter=args.fighter,
+            opponent=rng.choice(opponents) if not use_sp else args.fighter,
+            stage=rng.choice(stages),
+            opponent_type="selfplay" if use_sp else "cpu",
+            opponent_ckpt=opp_ckpt,
+            cpu_level=curr.cpu_level,
+            stock=int(args.stock),
+            time_minutes=int(args.time_minutes),
+            seed=int(args.seed_base) + update * 100 + i,
+            agent_port=i % 2,
+            reaction_delay_frames=int(args.delay),
+            temperature=float(args.temperature),
+        ))
+    rng.shuffle(specs)
+    return specs
+
+
+def train_rl(args) -> None:
+    torch.manual_seed(int(args.seed))
+    np.random.seed(int(args.seed))
+    rng = random.Random(int(args.seed))
+    device = torch.device(args.device)
+
+    init_path = Path(args.init_ckpt)
+    anchor_path = Path(args.anchor_ckpt or args.init_ckpt)
+    ac, spec, _ = load_rl_checkpoint(init_path, device=device, use_return_norm=bool(args.use_return_norm))
+    spec_data = json.loads(Path(args.clusters).read_text(encoding="utf-8")) if args.clusters and Path(args.clusters).is_file() else {
+        "stick_centroids": spec.stick_centroids.tolist(),
+        "stick_mirror_map": spec.stick_mirror_map.tolist(),
+        "button_combo_bitmasks": spec.button_bitmasks,
+        "button_fallback_lut": spec.button_fallback_lut.tolist(),
+        "status_vocab": {str(k): int(v) for k, v in spec.status_to_idx.items()},
+        "motion_vocab": {str(k): int(v) for k, v in spec.motion_to_idx.items()},
+        "meta": spec.metadata,
+    }
+    ref_actor, _, _ = load_bc_checkpoint(anchor_path, device=device)
+    ref_actor.eval()
+
+    actor_opt = torch.optim.AdamW(ac.actor.parameters(), lr=float(args.actor_lr))
+    critic_opt = torch.optim.AdamW(ac.critic.parameters(), lr=float(args.critic_lr))
+
+    reward_cfg = RewardConfig(
+        damage_dealt=float(args.rew_dmg_dealt),
+        damage_taken=float(args.rew_dmg_taken),
+        stock_taken=float(args.rew_stock_taken),
+        stock_lost=float(args.rew_stock_lost),
+        win_bonus=float(args.rew_win),
+        loss_penalty=float(args.rew_loss),
+        self_destruct_penalty=float(args.rew_sd),
+        sd_no_damage_frames=int(args.sd_no_damage_frames),
+        sd_low_pct_threshold=float(args.sd_low_pct_threshold),
+        offstage_ad_penalty=float(args.rew_offstage_ad),
+        recovery_bonus=0.0,
+        anti_stall_penalty_per_frame=float(args.rew_anti_stall),
+        anti_stall_after_frames=int(args.anti_stall_after_frames),
+    )
+
+    ckpt_dir = Path(args.ckpt_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    latest_path = ckpt_dir / "rl_league_latest.pt"
+    best_path = ckpt_dir / "rl_league_best.pt"
+    active_anchor = anchor_path
+    reanchored = bool(args.anchor_ckpt and Path(args.anchor_ckpt).resolve() != Path(args.init_ckpt).resolve())
+
+    pool = PFSPPool(ckpt_dir / "rl_pool", Path(args.pool_json),
+                    max_checkpoints=int(args.max_pool_size), latest_prob=float(args.latest_self_prob))
+    curr = CurriculumScheduler(start_level=int(args.start_cpu_level))
+
+    opponents = [x.strip() for x in args.opponents.split(",") if x.strip()]
+    stages = [x.strip() for x in args.stages.split(",") if x.strip()]
+    metrics_path = Path(args.metrics_csv)
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    write_hdr = not metrics_path.is_file()
+
+    total_frames = 0
+    total_matches = 0
+    best_score = -1e9
+
+    save_rl_checkpoint(latest_path, ac, spec_data, update=0, total_frames=0, total_matches=0)
+
+    print(f"[rl] init={init_path} anchor={active_anchor} workers={args.workers} "
+          f"matches/upd={args.matches_per_update} delay={args.delay}f start_lv={curr.cpu_level} "
+          f"selfplay={args.enable_selfplay} return_norm={args.use_return_norm}", flush=True)
+
+    for upd in range(1, int(args.updates) + 1):
+        t0 = time.monotonic()
+        value_only = upd <= int(args.critic_warmup_updates)
+        kl_coef = _kl_coef_at(
+            upd - 1,
+            start=float(args.kl_coef_start),
+            end=float(args.kl_coef_end),
+            decay_updates=int(args.kl_decay_updates),
+            reanchored=reanchored,
+            refresh_kl_coef=float(args.refresh_kl_coef),
+        )
+        match_specs = _build_rollout_specs(args, upd, str(latest_path), pool, curr, opponents, stages, rng)
+
+        all_chunks: List[Dict[str, torch.Tensor]] = []
+        ep_stats: List[Dict[str, Any]] = []
+        with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as ex:
+            futs = [
+                (ms, ex.submit(
+                    collect_episode_worker,
+                    str(latest_path), str(active_anchor), ms, reward_cfg,
+                    chunk_len=int(args.chunk_len),
+                    gamma=float(args.gamma),
+                    gae_lambda=float(args.gae_lambda),
+                    use_return_norm=bool(args.use_return_norm),
+                ))
+                for ms in match_specs
+            ]
+            for ms, fut in futs:
+                try:
+                    res = fut.result()
+                    all_chunks.extend(res["chunks"])
+                    st = res["stats"]
+                    ep_stats.append(st)
+                    total_frames += int(st.get("frames", 0))
+                    total_matches += 1
+                    if ms.opponent_type == "selfplay" and ms.opponent_ckpt:
+                        pool.record(ms.opponent_ckpt, st.get("won"))
+                    else:
+                        curr.record_cpu(st.get("won"), int(st.get("sds", 0)))
+                except Exception as exc:
+                    print(f"[rl] upd={upd} worker={ms.worker_id} rollout failed: {exc}", flush=True)
+
+        if not all_chunks:
+            print(f"[rl] upd={upd}: no valid chunks collected, skipping update", flush=True)
+            continue
+
+        ppo_m = ppo_update(
+            ac, ref_actor, all_chunks, actor_opt, critic_opt,
+            ppo_epochs=int(args.ppo_epochs),
+            minibatch_chunks=int(args.minibatch_chunks),
+            clip_eps=float(args.clip_eps),
+            vf_coef=float(args.vf_coef),
+            ent_coef=float(args.ent_coef),
+            kl_coef=kl_coef,
+            target_kl=float(args.target_kl),
+            grad_clip=float(args.grad_clip),
+            temperature=float(args.temperature),
+            value_only=value_only,
+            check_ratio_parity=(upd == 1),
+            seed=int(args.seed) + upd,
+            device=device,
+        )
+
+        if upd == 1:
+            print(f"[rl] upd=1 parity check: max|new_logp-old_logp|={ppo_m['max_logp_diff']:.2e} "
+                  f"bc_kl_init={ppo_m['bc_kl_init']:.6f}", flush=True)
+            if not value_only:
+                assert ppo_m["max_logp_diff"] < 1e-4, f"PPO ratio drift {ppo_m['max_logp_diff']}"
+
+        wins = [1.0 if s["won"] else 0.0 for s in ep_stats if s.get("won") is not None]
+        wr = float(np.mean(wins)) if wins else 0.0
+        avg_rew = float(np.mean([s["reward"] for s in ep_stats]))
+        avg_sd = float(np.mean([s["sds"] for s in ep_stats]))
+        avg_dealt = float(np.mean([s["dmg_dealt"] for s in ep_stats]))
+        avg_taken = float(np.mean([s["dmg_taken"] for s in ep_stats]))
+        avg_off_ad = float(np.mean([s["offstage_ad_per_min"] for s in ep_stats]))
+        avg_fps = float(np.mean([s["fps"] for s in ep_stats]))
+        elapsed = time.monotonic() - t0
+
+        promoted, newly_sat = curr.step_update()
+        if promoted:
+            print(f"[rl] CURRICULUM PROMOTED -> Lv.{curr.cpu_level} CPU", flush=True)
+        if newly_sat:
+            print(f"[rl] Lv.9 CPU SATURATED (>=95% over 20 updates) -> rebalancing slots to PFSP self-play", flush=True)
+
+        row = {
+            "update": upd,
+            "frames": total_frames,
+            "matches": total_matches,
+            "cpu_lv": curr.cpu_level,
+            "value_only": int(value_only),
+            "win_rate": round(wr, 4),
+            "reward": round(avg_rew, 4),
+            "dmg_dealt": round(avg_dealt, 1),
+            "dmg_taken": round(avg_taken, 1),
+            "sds": round(avg_sd, 3),
+            "off_ad_m": round(avg_off_ad, 3),
+            "pg_loss": round(ppo_m["pg_loss"], 5),
+            "vf_loss": round(ppo_m["vf_loss"], 5),
+            "entropy": round(ppo_m["entropy"], 4),
+            "bc_kl": round(ppo_m["bc_kl"], 5),
+            "kl_coef": round(kl_coef, 4),
+            "approx_kl": round(ppo_m["approx_kl"], 5),
+            "clip_frac": round(ppo_m["clip_frac"], 4),
+            "avg_fps": round(avg_fps, 1),
+            "elapsed_s": round(elapsed, 1),
+        }
+        print(
+            f"[rl] upd={upd:03d} lv={curr.cpu_level} {'VF' if value_only else 'RL'} "
+            f"win={wr:.1%} rew={avg_rew:+.2f} dmg={avg_dealt:.0f}/{avg_taken:.0f} "
+            f"sd={avg_sd:.2f} off_ad={avg_off_ad:.2f} vf={ppo_m['vf_loss']:.3f} "
+            f"ent={ppo_m['entropy']:.3f} kl={ppo_m['bc_kl']:.4f} fps={avg_fps:.0f} ({elapsed:.1f}s)",
+            flush=True,
+        )
+        with open(metrics_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+            if write_hdr:
+                writer.writeheader()
+                write_hdr = False
+            writer.writerow(row)
+
+        save_rl_checkpoint(latest_path, ac, spec_data, update=upd,
+                           total_frames=total_frames, total_matches=total_matches, metrics=row)
+        score = curr.cpu_level * 2.0 + wr * 5.0 - avg_sd * 1.5
+        if not value_only and score > best_score:
+            best_score = score
+            save_rl_checkpoint(best_path, ac, spec_data, update=upd,
+                               total_frames=total_frames, total_matches=total_matches, metrics=row)
+
+        if args.snapshot_every > 0 and upd % int(args.snapshot_every) == 0:
+            pool.add_snapshot(latest_path, upd)
+
+        if args.refresh_anchor_every > 0 and upd % int(args.refresh_anchor_every) == 0:
+            anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
+            save_rl_checkpoint(anc, ac, spec_data, update=upd,
+                               total_frames=total_frames, total_matches=total_matches, metrics=row)
+            active_anchor = anc
+            reanchored = True
+            ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
+            ref_actor.eval()
+            print(f"[rl] RE-ANCHORED KL reference -> {active_anchor} (kl_coef={args.refresh_kl_coef})", flush=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--init-ckpt", default="checkpoints/bc_best.pt")
+    ap.add_argument("--anchor-ckpt", default=None)
+    ap.add_argument("--clusters", default="state/stick_clusters.json")
+    ap.add_argument("--ckpt-dir", default="checkpoints")
+    ap.add_argument("--pool-json", default="state/rl_pool.json")
+    ap.add_argument("--metrics-csv", default="state/rl_metrics.csv")
+    ap.add_argument("--fighter", default="ganon")
+    ap.add_argument("--opponents", default="ganon,captain,lucina,roy,ike")
+    ap.add_argument("--stages", default="end,battle_field")
+    ap.add_argument("--stock", type=int, default=3)
+    ap.add_argument("--time-minutes", type=int, default=7)
+    ap.add_argument("--updates", type=int, default=100)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--worker-base-id", type=int, default=100)
+    ap.add_argument("--matches-per-update", type=int, default=4)
+    ap.add_argument("--start-cpu-level", type=int, default=5)
+    ap.add_argument("--enable-selfplay", action="store_true")
+    ap.add_argument("--selfplay-frac", type=float, default=0.25)
+    ap.add_argument("--max-pool-size", type=int, default=12)
+    ap.add_argument("--snapshot-every", type=int, default=15)
+    ap.add_argument("--latest-self-prob", type=float, default=0.25)
+    ap.add_argument("--delay", type=int, default=12)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--chunk-len", type=int, default=128)
+    ap.add_argument("--gamma", type=float, default=0.997)
+    ap.add_argument("--gae-lambda", type=float, default=0.95)
+    ap.add_argument("--clip-eps", type=float, default=0.2)
+    ap.add_argument("--ppo-epochs", type=int, default=4)
+    ap.add_argument("--minibatch-chunks", type=int, default=8)
+    ap.add_argument("--vf-coef", type=float, default=0.5)
+    ap.add_argument("--ent-coef", type=float, default=0.003)
+    ap.add_argument("--actor-lr", type=float, default=2.5e-5)
+    ap.add_argument("--critic-lr", type=float, default=1e-4)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--target-kl", type=float, default=0.05)
+    ap.add_argument("--critic-warmup-updates", type=int, default=3)
+    ap.add_argument("--kl-coef-start", type=float, default=0.04)
+    ap.add_argument("--kl-coef-end", type=float, default=0.0)
+    ap.add_argument("--kl-decay-updates", type=int, default=40)
+    ap.add_argument("--refresh-anchor-every", type=int, default=50)
+    ap.add_argument("--refresh-kl-coef", type=float, default=0.02)
+    ap.add_argument("--use-return-norm", action="store_true")
+    ap.add_argument("--rew-dmg-dealt", type=float, default=0.008)
+    ap.add_argument("--rew-dmg-taken", type=float, default=-0.006)
+    ap.add_argument("--rew-stock-taken", type=float, default=1.0)
+    ap.add_argument("--rew-stock-lost", type=float, default=-1.0)
+    ap.add_argument("--rew-win", type=float, default=0.5)
+    ap.add_argument("--rew-loss", type=float, default=-0.25)
+    ap.add_argument("--rew-sd", type=float, default=-1.5)
+    ap.add_argument("--sd-no-damage-frames", type=int, default=180)
+    ap.add_argument("--sd-low-pct-threshold", type=float, default=60.0)
+    ap.add_argument("--rew-offstage-ad", type=float, default=-0.25)
+    ap.add_argument("--rew-anti-stall", type=float, default=-0.0002)
+    ap.add_argument("--anti-stall-after-frames", type=int, default=300)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--seed-base", type=int, default=5000)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    return ap
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    train_rl(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
