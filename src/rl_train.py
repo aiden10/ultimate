@@ -516,7 +516,10 @@ def train_rl(args) -> None:
         from .onnx_policy import export_onnx_atomic
         export_onnx_atomic(ac, actor_onnx_path)
     if args.enable_selfplay and len(pool.entries) == 0 and getattr(args, "seed_pool_from_init", False):
-        pool.add_snapshot(init_path, 0, tag=str(getattr(args, "run_tag", "") or "init"))
+        seeded = pool.add_snapshot(init_path, 0, tag=str(getattr(args, "run_tag", "") or "init"))
+        if use_onnx:
+            from .onnx_policy import export_onnx_atomic
+            export_onnx_atomic(ac, seeded.with_suffix(".onnx"))
 
     print(f"[rl] init={init_path} anchor={active_anchor} workers={args.workers} "
           f"matches/upd={args.matches_per_update} delay={args.delay}f start_lv={curr.cpu_level} "
@@ -549,6 +552,14 @@ def train_rl(args) -> None:
 
         all_chunks: List[Dict[str, torch.Tensor]] = []
         ep_stats: List[Dict[str, Any]] = []
+        def _opp_onnx_for(ms: MatchSpec) -> Optional[str]:
+            if actor_onnx_path is None or ms.opponent_type != "selfplay" or not ms.opponent_ckpt:
+                return None
+            if ms.opponent_ckpt == str(latest_path.resolve()):
+                return str(actor_onnx_path)
+            cand = Path(ms.opponent_ckpt).with_suffix(".onnx")
+            return str(cand) if cand.is_file() else None
+
         with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as ex:
             futs = [
                 (ms, ex.submit(
@@ -559,7 +570,7 @@ def train_rl(args) -> None:
                     gae_lambda=float(args.gae_lambda),
                     use_return_norm=bool(args.use_return_norm),
                     actor_onnx_path=str(actor_onnx_path) if actor_onnx_path is not None else None,
-                    opp_onnx_path=str(actor_onnx_path) if (actor_onnx_path is not None and ms.opponent_type == "selfplay" and ms.opponent_ckpt == str(latest_path.resolve())) else None,
+                    opp_onnx_path=_opp_onnx_for(ms),
                 ))
                 for ms in match_specs
             ]
@@ -704,7 +715,10 @@ def train_rl(args) -> None:
             print(f"[rl] opp_stats@{upd:03d}: {summary}", flush=True)
 
         if args.snapshot_every > 0 and upd % int(args.snapshot_every) == 0:
-            pool.add_snapshot(latest_path, upd, tag=str(getattr(args, "run_tag", "") or ""))
+            snap = pool.add_snapshot(latest_path, upd, tag=str(getattr(args, "run_tag", "") or ""))
+            if use_onnx:
+                from .onnx_policy import export_onnx_atomic
+                export_onnx_atomic(ac, snap.with_suffix(".onnx"))
 
         if args.refresh_anchor_every > 0 and upd % int(args.refresh_anchor_every) == 0:
             anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
