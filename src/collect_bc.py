@@ -147,7 +147,10 @@ def convert_split(
             ep = {k: npz[k] for k in npz.files}
         meta = json.loads(str(np.asarray(ep["meta_json"]).item()))
         fnames = [str(x).lower() for x in meta.get("fighter_names", ["", ""])]
-        if target_fighter:
+        dagger_port = meta.get("dagger_cpu_port")
+        if dagger_port in (0, 1):
+            ports = [int(dagger_port)]
+        elif target_fighter:
             ports = [i for i in (0, 1) if fnames[i] == target_fighter.lower()]
             if not ports:
                 continue  # skip matches without target fighter
@@ -170,6 +173,8 @@ def convert_split(
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--raw-dir", type=Path, default=Path("data/raw_replays"))
+    ap.add_argument("--extra-dir", type=Path, action="append", default=[],
+                    help="additional raw replay dirs (e.g. data/dagger_replays); new matches go to train only")
     ap.add_argument("--clusters", type=Path, default=DEFAULT_CLUSTERS_PATH)
     ap.add_argument("--out-dir", type=Path, default=Path("data"))
     ap.add_argument("--split-path", type=Path, default=DEFAULT_SPLIT_PATH)
@@ -183,6 +188,9 @@ def main(argv=None) -> int:
 
     spec = EncodingSpec.load(args.clusters)
     paths = sorted(args.raw_dir.glob("*.npz"))
+    for extra_d in (args.extra_dir or []):
+        if Path(extra_d).is_dir():
+            paths.extend(sorted(Path(extra_d).glob("*.npz")))
     if not paths:
         raise FileNotFoundError(f"no .npz files found in {args.raw_dir}")
 

@@ -430,6 +430,7 @@ def train_rl(args) -> None:
 
     reward_cfg = RewardConfig(
         damage_dealt=float(args.rew_dmg_dealt),
+        damage_dealt_cap=float(args.rew_dmg_cap),
         damage_taken=float(args.rew_dmg_taken),
         stock_taken=float(args.rew_stock_taken),
         stock_lost=float(args.rew_stock_lost),
@@ -685,6 +686,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--refresh-kl-coef", type=float, default=0.02)
     ap.add_argument("--use-return-norm", action="store_true")
     ap.add_argument("--rew-dmg-dealt", type=float, default=0.008)
+    ap.add_argument("--rew-dmg-cap", type=float, default=0.0,
+                    help="cap per-hit damage_dealt reward (>0 curbs F-Smash reward hacking, e.g. 12.0)")
     ap.add_argument("--rew-dmg-taken", type=float, default=-0.006)
     ap.add_argument("--rew-stock-taken", type=float, default=1.0)
     ap.add_argument("--rew-stock-lost", type=float, default=-1.0)

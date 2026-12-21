@@ -52,6 +52,7 @@ from .rl_model import (  # noqa: E402
 @dataclass
 class RewardConfig:
     damage_dealt: float = 0.008
+    damage_dealt_cap: float = 0.0  # >0 caps per-frame damage reward (e.g. 12.0) to curb smash-attack spam
     damage_taken: float = -0.006
     stock_taken: float = 1.0
     stock_lost: float = -1.0
@@ -147,7 +148,8 @@ class RewardTracker:
         d_self = float(sp.percent) - self._prev_self_pct
         any_dmg = False
         if d_opp > 0.1 and int(op.stocks) == self._prev_opp_stk:
-            r += d_opp * self.cfg.damage_dealt
+            d_eff = min(d_opp, self.cfg.damage_dealt_cap) if self.cfg.damage_dealt_cap > 0.0 else d_opp
+            r += d_eff * self.cfg.damage_dealt
             self.dmg_dealt += d_opp
             any_dmg = True
         if d_self > 0.1 and int(sp.stocks) == self._prev_self_stk:
