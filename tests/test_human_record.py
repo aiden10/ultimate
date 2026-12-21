@@ -25,7 +25,7 @@ from src.finetune_human import build_human_shard, build_parser, finetune  # noqa
 from src.model import UltimateBCModel, save_bc_checkpoint  # noqa: E402
 
 
-def _make_human_match(t_len: int = 160, human_port: int = 1) -> list[GameState]:
+def _make_human_match(t_len: int = 320, human_port: int = 1, include_results: bool = True) -> list[GameState]:
     states: list[GameState] = []
     for t in range(t_len):
         gs = GameState(frame=t, match_state=MatchState.IN_GAME, stage_id=3, match_id=3, worker_id=50, num_ports=2)
@@ -40,8 +40,9 @@ def _make_human_match(t_len: int = 160, human_port: int = 1) -> list[GameState]:
                 ctrl=ControllerState(stick_x=float(np.sin(t * 0.2)), stick_y=0.0, cstick_x=cx, cstick_y=0.0, buttons=btn),
             )
         states.append(gs)
-    res = GameState(frame=t_len, match_state=MatchState.RESULTS, stage_id=3, match_id=3, worker_id=50, num_ports=2, winner_port=human_port)
-    states.append(res)
+    if include_results:
+        res = GameState(frame=t_len, match_state=MatchState.RESULTS, stage_id=3, match_id=3, worker_id=50, num_ports=2, winner_port=human_port)
+        states.append(res)
     return states
 
 
@@ -50,8 +51,20 @@ class HumanRecordTestSuite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             rec_dir = tmp / "human_replays"
+            # Partial match (closed mid-game, no RESULTS / winner_port=-1) must be skipped.
+            skipped = _save_human_replay(
+                _make_human_match(t_len=320, human_port=1, include_results=False),
+                record_dir=rec_dir,
+                agent_port=0,
+                checkpoint_path="checkpoints/rl_league_best.pt",
+                stock=3,
+                time_minutes=7,
+                elapsed_wall_sec=10.0,
+                is_human=True,
+            )
+            self.assertIsNone(skipped)
             saved = _save_human_replay(
-                _make_human_match(t_len=160, human_port=1),
+                _make_human_match(t_len=320, human_port=1, include_results=True),
                 record_dir=rec_dir,
                 agent_port=0,
                 checkpoint_path="checkpoints/rl_league_best.pt",

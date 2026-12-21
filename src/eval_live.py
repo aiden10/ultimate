@@ -249,7 +249,7 @@ def _save_human_replay(
         },
     )
     try:
-        validate_raw_episode(ep, min_frames=120, require_winner=False, require_active_inputs=False)
+        validate_raw_episode(ep, min_frames=300, require_winner=True, require_active_inputs=False)
     except ReplayValidationError as exc:
         print(f"[record] skipped match#{mid}: {exc}", flush=True)
         return None
