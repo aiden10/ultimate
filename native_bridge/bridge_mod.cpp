@@ -301,6 +301,12 @@ struct SlotTrack {
     float raw_sub_x = 0.0f;
     float raw_sub_y = 0.0f;
     bool has_raw_sub = false;
+    uint32_t sub_calls = 0;
+    uint32_t sub_nz = 0;
+    uint32_t sub_unmatched = 0;
+    uint32_t upd_calls = 0;
+    uint32_t upd_p40_nz = 0;
+    uint32_t upd_p50_nz = 0;
     FighterState state = {}; /* ctrl/flags captured before scripts; state refreshed at exchange */
 };
 SlotTrack g_slots[SSBU_IPC_NUM_PORTS];
@@ -1000,6 +1006,13 @@ void exchange_ipc_frame(Ctx* c, bool refresh_state = true) {
                           sp.match_id, s0, s1, sp.players[0].status_id, sp.players[1].status_id,
                           static_cast<int>(win));
             log_msg(wbuf);
+            char sbuf[256];
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "[bridge] sub_diag p0(sub=%u/%u upd=%u p40=%u p50=%u) p1(sub=%u/%u upd=%u p40=%u p50=%u) unmatched=%u",
+                          g_slots[0].sub_nz, g_slots[0].sub_calls, g_slots[0].upd_calls, g_slots[0].upd_p40_nz, g_slots[0].upd_p50_nz,
+                          g_slots[1].sub_nz, g_slots[1].sub_calls, g_slots[1].upd_calls, g_slots[1].upd_p40_nz, g_slots[1].upd_p50_nz,
+                          g_slots[0].sub_unmatched);
+            log_msg(sbuf);
         }
     }
 
@@ -1088,14 +1101,21 @@ void on_input_get_sub(Ctx* c, void*) {
     float sub[4] = {};
     std::memcpy(sub, &c->v[0], sizeof(sub));
     AcquireSRWLockExclusive(&g_lock);
+    bool matched = false;
     for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i) {
         if (in_obj && g_slots[i].in_obj == in_obj) {
+            g_slots[i].sub_calls += 1;
             g_slots[i].raw_sub_x = sub[0];
             g_slots[i].raw_sub_y = sub[1];
             g_slots[i].has_raw_sub = true;
+            if (sub[0] > 0.25f || sub[0] < -0.25f || sub[1] > 0.25f || sub[1] < -0.25f) {
+                g_slots[i].sub_nz += 1;
+            }
+            matched = true;
             break;
         }
     }
+    if (!matched) g_slots[0].sub_unmatched += 1;
     ReleaseSRWLockExclusive(&g_lock);
     if ((sub[0] > 0.25f || sub[0] < -0.25f || sub[1] > 0.25f || sub[1] < -0.25f) &&
         env_flag_on("SSBU_BRIDGE_LOG_SUB")) {
@@ -1190,6 +1210,29 @@ void on_input_update(Ctx* c, void*) {
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
+    float p40x = ldf32(p + 0x40), p40y = ldf32(p + 0x44);
+    float p50x = ldf32(p + 0x50), p50y = ldf32(p + 0x54);
+    if (!hit) {
+        AcquireSRWLockExclusive(&g_lock);
+        for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i) {
+            if (g_slots[i].input_p == p) {
+                g_slots[i].upd_calls += 1;
+                if (p40x > 0.25f || p40x < -0.25f || p40y > 0.25f || p40y < -0.25f) {
+                    g_slots[i].upd_p40_nz += 1;
+                    if (!g_slots[i].has_raw_sub) {
+                        g_slots[i].raw_sub_x = p40x;
+                        g_slots[i].raw_sub_y = p40y;
+                        g_slots[i].has_raw_sub = true;
+                    }
+                }
+                if (p50x > 0.25f || p50x < -0.25f || p50y > 0.25f || p50y < -0.25f) {
+                    g_slots[i].upd_p50_nz += 1;
+                }
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_lock);
+    }
     if (hit) {
         stf32(p + 0x40, csx);
         stf32(p + 0x44, csy);
