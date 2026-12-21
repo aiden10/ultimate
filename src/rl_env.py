@@ -37,10 +37,11 @@ from .constants import compute_is_offstage, get_stage_bounds  # noqa: E402
 from .encoding import (  # noqa: E402
     CSTICK_CLASS_TO_XY,
     ESCAPE_AIR_STATUS_ID,
+    GUARD_DAMAGE_STATUS_ID,
     EncodingSpec,
     encode_live_frame,
 )
-from .eval_live import LiveUltimateAgent  # noqa: E402
+from .eval_live import LiveUltimateAgent, make_split_obs_state  # noqa: E402
 from .model import UltimateBCModel, load_bc_checkpoint  # noqa: E402
 from .rl_model import (  # noqa: E402
     UltimateActorCritic,
@@ -64,6 +65,7 @@ class RewardConfig:
     sd_no_damage_frames: int = 180
     sd_low_pct_threshold: float = 60.0
     offstage_ad_penalty: float = -0.25
+    guard_block_bonus: float = 0.0  # small CPU-only GUARD_DAMAGE entry bonus (e.g. 0.02); disabled in self-play
     recovery_bonus: float = 0.0  # KEEP 0.0! Positive values cause ledge-farming reward hacking.
     anti_stall_penalty_per_frame: float = -0.0002
     anti_stall_after_frames: int = 300
@@ -91,6 +93,8 @@ class MatchSpec:
     seed: int = 1
     agent_port: int = 0
     reaction_delay_frames: int = 12
+    self_delay_frames: Optional[int] = None
+    opp_delay_frames: Optional[int] = None
     temperature: float = 1.0
 
 
@@ -122,7 +126,7 @@ class RewardTracker:
         self.in_game_frames = 0
         self.total_reward = 0.0
 
-    def step(self, state: GameState) -> float:
+    def step(self, state: GameState, *, is_cpu_opp: bool = False) -> float:
         sp = state.players[self.agent_port]
         op = state.players[self.opp_port]
         bounds = get_stage_bounds(int(state.stage_id))
@@ -201,6 +205,10 @@ class RewardTracker:
                 self.offstage_ad += 1
             else:
                 self.onstage_ad += 1
+        # CPU-only GUARD_DAMAGE entry bonus (anti-farming: strictly disabled in self-play).
+        if is_cpu_opp and self.cfg.guard_block_bonus > 0.0:
+            if int(sp.status_id) == GUARD_DAMAGE_STATUS_ID and self._prev_self_status != GUARD_DAMAGE_STATUS_ID:
+                r += self.cfg.guard_block_bonus
 
         self._prev_self_pct = float(sp.percent)
         self._prev_opp_pct = float(op.percent)
@@ -412,10 +420,16 @@ def collect_episode_worker(
             intra_threads=1, seed=int(match_spec.seed) * 31 + int(match_spec.worker_id),
         )
 
+    self_delay = int(match_spec.reaction_delay_frames if match_spec.self_delay_frames is None else match_spec.self_delay_frames)
+    opp_delay = int(match_spec.reaction_delay_frames if match_spec.opp_delay_frames is None else match_spec.opp_delay_frames)
+    include_plats = int(ac.actor.encoder.cont_dim) >= 54
+    is_cpu_opp = match_spec.opponent_type == "cpu"
+
     opp_agent: Optional[LiveUltimateAgent] = None
     opp_ort = None
     opp_ort_hx = None
     opp_delay_q: Deque[GameState] = collections.deque()
+    opp_self_q: Deque[GameState] = collections.deque()
     opp_prev_b = spec.btn_pad_idx
     opp_prev_m = spec.main_pad_idx
     opp_prev_c = spec.cstick_pad_idx
@@ -440,6 +454,8 @@ def collect_episode_worker(
                 temperature=match_spec.temperature,
                 sample_buttons=True, sample_main=True, sample_cstick=True,
                 reaction_delay_frames=match_spec.reaction_delay_frames,
+                self_delay_frames=self_delay,
+                opp_delay_frames=opp_delay,
             )
         # Override opponent slot via IPC (human slot avoids CPU AI interfering).
         if opp_port == 0:
@@ -472,6 +488,7 @@ def collect_episode_worker(
 
     tracker = RewardTracker(reward_cfg, match_spec.agent_port)
     delay_q: Deque[GameState] = collections.deque()
+    learner_opp_q: Deque[GameState] = collections.deque()
     hx = ac.init_hidden(1, "cpu")
     ort_hx = ort_actor.init_hidden() if ort_actor is not None else None
     prev_btn = spec.btn_pad_idx
@@ -521,19 +538,35 @@ def collect_episode_worker(
 
         ig_count += 1
         last_ig_state = st
-        step_r = tracker.step(st)
+        step_r = tracker.step(st, is_cpu_opp=is_cpu_opp)
         if pending_step:
             buf_rew[-1] += step_r
             pending_step = False
 
-        # Delay queue (keeps learner + self-play opponent at realistic reaction time).
-        delay_q.append(st)
+        # Split delay (self_delay=0f proprioception, opp_delay=12f reaction time) or uniform FIFO.
         learner_act: Optional[ControllerAction] = None
-        if len(delay_q) <= match_spec.reaction_delay_frames:
-            learner_act = ControllerAction(mode=int(ControlMode.OVERRIDE))
+        obs_state: Optional[GameState] = None
+        if self_delay == opp_delay:
+            delay_q.append(st)
+            if len(delay_q) <= self_delay:
+                learner_act = ControllerAction(mode=int(ControlMode.OVERRIDE))
+            else:
+                obs_state = delay_q.popleft()
         else:
-            obs_state = delay_q.popleft()
-            enc = encode_live_frame(obs_state, match_spec.agent_port, spec)
+            if self_delay == 0:
+                self_st = st
+            else:
+                delay_q.append(st)
+                self_st = delay_q[0] if len(delay_q) <= self_delay else delay_q.popleft()
+            if opp_delay == 0:
+                opp_st = st
+            else:
+                learner_opp_q.append(st)
+                opp_st = learner_opp_q[0] if len(learner_opp_q) <= opp_delay else learner_opp_q.popleft()
+            obs_state = make_split_obs_state(self_st, opp_st, match_spec.agent_port)
+
+        if obs_state is not None:
+            enc = encode_live_frame(obs_state, match_spec.agent_port, spec, include_platforms=include_plats)
             if ort_actor is not None and ort_hx is not None:
                 hx_before = ort_hx[:, 0, :].copy()
                 b_idx, m_idx, c_idx, logp, val, ort_hx = ort_actor.act_step_rl(
@@ -580,12 +613,27 @@ def collect_episode_worker(
         ctrl = Controller()
         ctrl.set(match_spec.agent_port, learner_act)
         if opp_ort is not None and opp_ort_hx is not None:
-            opp_delay_q.append(st)
-            if len(opp_delay_q) <= match_spec.reaction_delay_frames:
-                ctrl.set(opp_port, ControllerAction(mode=int(ControlMode.OVERRIDE)))
+            o_obs: Optional[GameState] = None
+            if self_delay == opp_delay:
+                opp_delay_q.append(st)
+                if len(opp_delay_q) <= self_delay:
+                    ctrl.set(opp_port, ControllerAction(mode=int(ControlMode.OVERRIDE)))
+                else:
+                    o_obs = opp_delay_q.popleft()
             else:
-                o_obs = opp_delay_q.popleft()
-                o_enc = encode_live_frame(o_obs, opp_port, spec)
+                if self_delay == 0:
+                    o_self_st = st
+                else:
+                    opp_self_q.append(st)
+                    o_self_st = opp_self_q[0] if len(opp_self_q) <= self_delay else opp_self_q.popleft()
+                if opp_delay == 0:
+                    o_opp_st = st
+                else:
+                    opp_delay_q.append(st)
+                    o_opp_st = opp_delay_q[0] if len(opp_delay_q) <= opp_delay else opp_delay_q.popleft()
+                o_obs = make_split_obs_state(o_self_st, o_opp_st, opp_port)
+            if o_obs is not None:
+                o_enc = encode_live_frame(o_obs, opp_port, spec, include_platforms=include_plats)
                 ob, om, oc, _, _, opp_ort_hx = opp_ort.act_step_rl(
                     o_enc, opp_prev_b, opp_prev_m, opp_prev_c, opp_ort_hx,
                     temperature=match_spec.temperature,

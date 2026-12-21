@@ -175,7 +175,8 @@ class UltimateActorCritic(nn.Module):
         actions_cstick: torch.Tensor,
         *,
         temperature: float = 1.0,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_split_entropy: bool = False,
+    ):
         """Evaluate joint logp, entropy, raw value, and trunk features ``h`` over ``[B, L]``.
 
         NOTE: Callers MUST keep ``self.actor.eval()`` (with ``requires_grad=True``) during PPO
@@ -216,6 +217,8 @@ class UltimateActorCritic(nn.Module):
 
         # Raw normalized value output (callers compare against normalized targets when use_return_norm=True)
         raw_value = self.critic(h)
+        if return_split_entropy:
+            return joint_logp, entropy, raw_value, h, h_out, ent_btn, ent_main
         return joint_logp, entropy, raw_value, h, h_out
 
     def exact_kl_to_reference(
@@ -316,9 +319,10 @@ def load_rl_checkpoint(
     device: str | torch.device = "cpu",
     *,
     use_return_norm: Optional[bool] = None,
+    expand_cont_dim: Optional[int] = None,
 ) -> Tuple[UltimateActorCritic, EncodingSpec, Dict[str, Any]]:
     """Load either an RL checkpoint or a BC checkpoint into ``UltimateActorCritic``."""
-    actor, spec, ckpt = load_bc_checkpoint(path, device=device)
+    actor, spec, ckpt = load_bc_checkpoint(path, device=device, expand_cont_dim=expand_cont_dim)
     rn_flag = bool(ckpt.get("use_return_norm", False)) if use_return_norm is None else bool(use_return_norm)
     ac = UltimateActorCritic(actor, use_return_norm=rn_flag).to(device)
     if "critic_state" in ckpt and ckpt["critic_state"] is not None:

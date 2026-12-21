@@ -218,6 +218,9 @@ def ppo_update(
     clip_eps: float = 0.2,
     vf_coef: float = 0.5,
     ent_coef: float = 0.003,
+    adaptive_entropy: bool = False,
+    ent_coef_btn: float = 0.004,
+    ent_coef_main: float = 0.0015,
     kl_coef: float = 0.04,
     target_kl: float = 0.05,
     grad_clip: float = 1.0,
@@ -254,6 +257,8 @@ def ppo_update(
     pg_losses: List[float] = []
     vf_losses: List[float] = []
     ent_vals: List[float] = []
+    ent_btn_vals: List[float] = []
+    ent_main_vals: List[float] = []
     kl_refs: List[float] = []
     approx_kls: List[float] = []
     clip_fracs: List[float] = []
@@ -292,11 +297,23 @@ def ppo_update(
             norm_adv = (mb["advantage"] - adv_mean) / adv_std
             ret_tgt = ac.ret_norm.normalize(mb["return"]) if ac.ret_norm is not None else mb["return"]
 
-            new_logp, entropy, raw_val, h_act, _ = ac.evaluate_actions(
-                mb, mb["hx_init"],
-                mb["act_btn"], mb["act_main"], mb["act_cstick"],
-                temperature=temperature,
-            )
+            if adaptive_entropy:
+                new_logp, entropy, raw_val, h_act, _, ent_btn_t, ent_main_t = ac.evaluate_actions(
+                    mb, mb["hx_init"],
+                    mb["act_btn"], mb["act_main"], mb["act_cstick"],
+                    temperature=temperature,
+                    return_split_entropy=True,
+                )
+                ent_btn_loss = (ent_btn_t * mask).sum() / denom
+                ent_main_loss = (ent_main_t * mask).sum() / denom
+            else:
+                new_logp, entropy, raw_val, h_act, _ = ac.evaluate_actions(
+                    mb, mb["hx_init"],
+                    mb["act_btn"], mb["act_main"], mb["act_cstick"],
+                    temperature=temperature,
+                )
+                ent_btn_loss = None
+                ent_main_loss = None
 
             vf_loss = ((raw_val - ret_tgt) ** 2 * mask).sum() / denom
             if value_only:
@@ -306,6 +323,9 @@ def ppo_update(
                 critic_opt.step()
                 vf_losses.append(float(vf_loss.item()))
                 ent_vals.append(float((entropy * mask).sum().item() / denom.item()))
+                if ent_btn_loss is not None and ent_main_loss is not None:
+                    ent_btn_vals.append(float(ent_btn_loss.item()))
+                    ent_main_vals.append(float(ent_main_loss.item()))
                 continue
 
             log_ratio = new_logp - mb["old_logp"]
@@ -322,7 +342,11 @@ def ppo_update(
             kl_ref_t = ac.exact_kl_to_reference(h_act, h_ref, ref_actor, temperature=temperature)
             kl_ref_loss = (kl_ref_t * mask).sum() / denom
 
-            total_loss = pg_loss + float(vf_coef) * vf_loss - float(ent_coef) * ent_loss + float(kl_coef) * kl_ref_loss
+            if adaptive_entropy and ent_btn_loss is not None and ent_main_loss is not None:
+                ent_term = float(ent_coef_btn) * ent_btn_loss + float(ent_coef_main) * ent_main_loss
+            else:
+                ent_term = float(ent_coef) * ent_loss
+            total_loss = pg_loss + float(vf_coef) * vf_loss - ent_term + float(kl_coef) * kl_ref_loss
 
             actor_opt.zero_grad(set_to_none=True)
             critic_opt.zero_grad(set_to_none=True)
@@ -340,6 +364,9 @@ def ppo_update(
             pg_losses.append(float(pg_loss.item()))
             vf_losses.append(float(vf_loss.item()))
             ent_vals.append(float(ent_loss.item()))
+            if ent_btn_loss is not None and ent_main_loss is not None:
+                ent_btn_vals.append(float(ent_btn_loss.item()))
+                ent_main_vals.append(float(ent_main_loss.item()))
             kl_refs.append(float(kl_ref_loss.item()))
             approx_kls.append(approx_kl)
             clip_fracs.append(clip_frac)
@@ -355,6 +382,8 @@ def ppo_update(
         "pg_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
         "vf_loss": float(np.mean(vf_losses)) if vf_losses else 0.0,
         "entropy": float(np.mean(ent_vals)) if ent_vals else 0.0,
+        "ent_btn": float(np.mean(ent_btn_vals)) if ent_btn_vals else 0.0,
+        "ent_main": float(np.mean(ent_main_vals)) if ent_main_vals else 0.0,
         "bc_kl": float(np.mean(kl_refs)) if kl_refs else bc_kl_init,
         "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
         "clip_frac": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
@@ -374,6 +403,9 @@ def _build_rollout_specs(
     stages: List[str],
     rng: random.Random,
 ) -> List[MatchSpec]:
+    n = int(args.matches_per_update)
+    self_delay_arg = getattr(args, "self_delay", None)
+    opp_delay_arg = getattr(args, "opp_delay", None)
     exploiter_target = str(getattr(args, "exploiter_target", "") or "").strip()
     if exploiter_target:
         # Step 5 exploiter loop: 100% of rollouts against frozen target checkpoint.
@@ -392,12 +424,13 @@ def _build_rollout_specs(
                 seed=int(args.seed_base) + update * 100 + i,
                 agent_port=i % 2,
                 reaction_delay_frames=int(args.delay),
+                self_delay_frames=self_delay_arg,
+                opp_delay_frames=opp_delay_arg,
                 temperature=float(args.temperature),
             ))
         rng.shuffle(specs)
         return specs
 
-    n = int(args.matches_per_update)
     sp_frac = curr.selfplay_fraction(float(args.selfplay_frac)) if (args.enable_selfplay and len(pool.entries) > 0) else 0.0
     n_sp = int(round(n * sp_frac)) if sp_frac > 0.0 else 0
     mixed_levels = [int(x.strip()) for x in str(getattr(args, "cpu_levels", "") or "").split(",") if x.strip()]
@@ -426,6 +459,8 @@ def _build_rollout_specs(
             seed=int(args.seed_base) + update * 100 + i,
             agent_port=i % 2,
             reaction_delay_frames=int(args.delay),
+            self_delay_frames=self_delay_arg,
+            opp_delay_frames=opp_delay_arg,
             temperature=float(args.temperature),
         ))
     rng.shuffle(specs)
@@ -440,7 +475,13 @@ def train_rl(args) -> None:
 
     init_path = Path(args.init_ckpt)
     anchor_path = Path(args.anchor_ckpt or args.init_ckpt)
-    ac, spec, _ = load_rl_checkpoint(init_path, device=device, use_return_norm=bool(args.use_return_norm))
+    expand_dim = int(args.expand_cont_dim) if getattr(args, "expand_cont_dim", 0) else None
+    ac, spec, _ = load_rl_checkpoint(
+        init_path,
+        device=device,
+        use_return_norm=bool(args.use_return_norm),
+        expand_cont_dim=expand_dim,
+    )
     spec_data = json.loads(Path(args.clusters).read_text(encoding="utf-8")) if args.clusters and Path(args.clusters).is_file() else {
         "stick_centroids": spec.stick_centroids.tolist(),
         "stick_mirror_map": spec.stick_mirror_map.tolist(),
@@ -450,7 +491,7 @@ def train_rl(args) -> None:
         "motion_vocab": {str(k): int(v) for k, v in spec.motion_to_idx.items()},
         "meta": spec.metadata,
     }
-    ref_actor, _, _ = load_bc_checkpoint(anchor_path, device=device)
+    ref_actor, _, _ = load_bc_checkpoint(anchor_path, device=device, expand_cont_dim=expand_dim)
     ref_actor.eval()
 
     actor_opt = torch.optim.AdamW(ac.actor.parameters(), lr=float(args.actor_lr))
@@ -470,6 +511,7 @@ def train_rl(args) -> None:
         sd_no_damage_frames=int(args.sd_no_damage_frames),
         sd_low_pct_threshold=float(args.sd_low_pct_threshold),
         offstage_ad_penalty=float(args.rew_offstage_ad),
+        guard_block_bonus=float(args.rew_guard_block),
         recovery_bonus=0.0,
         anti_stall_penalty_per_frame=float(args.rew_anti_stall),
         anti_stall_after_frames=int(args.anti_stall_after_frames),
@@ -504,6 +546,11 @@ def train_rl(args) -> None:
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     write_hdr = not metrics_path.is_file()
 
+    adaptive_entropy = bool(getattr(args, "adaptive_entropy", False))
+    ent_coef_btn = float(getattr(args, "ent_btn_init", 0.004))
+    ent_coef_main = float(getattr(args, "ent_main_init", 0.0015))
+    guard_anchor_refresh = bool(getattr(args, "guard_anchor_refresh", False))
+    last_anchor_score = -1e9
     total_frames = 0
     total_matches = 0
     best_score = -1e9
@@ -512,18 +559,44 @@ def train_rl(args) -> None:
     opp_stats: Dict[str, Dict[str, float]] = {}
 
     save_rl_checkpoint(latest_path, ac, spec_data, update=0, total_frames=0, total_matches=0)
+    if expand_dim is not None:
+        anc0 = ckpt_dir / "rl_anchor_upd0000.pt"
+        if anchor_path.resolve() == init_path.resolve():
+            save_rl_checkpoint(anc0, ac, spec_data, update=0, total_frames=0, total_matches=0)
+        else:
+            ref_payload: Dict[str, Any] = {
+                "model_state": ref_actor.state_dict(),
+                "model_config": dict(ref_actor.model_config),
+                "arch": {
+                    "hidden_dim": ref_actor.hidden_dim,
+                    "num_layers": ref_actor.num_layers,
+                    "proj_dim": ref_actor.encoder.proj_dim,
+                },
+                "encoding_spec": spec_data,
+                "update": 0,
+            }
+            tmp_anc = anc0.with_name(anc0.name + ".tmp")
+            torch.save(ref_payload, tmp_anc)
+            tmp_anc.replace(anc0)
+        active_anchor = anc0
     if actor_onnx_path is not None:
         from .onnx_policy import export_onnx_atomic
         export_onnx_atomic(ac, actor_onnx_path)
     if args.enable_selfplay and len(pool.entries) == 0 and getattr(args, "seed_pool_from_init", False):
-        seeded = pool.add_snapshot(init_path, 0, tag=str(getattr(args, "run_tag", "") or "init"))
+        seeded = pool.add_snapshot(latest_path, 0, tag=str(getattr(args, "run_tag", "") or "init"))
         if use_onnx:
             from .onnx_policy import export_onnx_atomic
             export_onnx_atomic(ac, seeded.with_suffix(".onnx"))
 
-    print(f"[rl] init={init_path} anchor={active_anchor} workers={args.workers} "
-          f"matches/upd={args.matches_per_update} delay={args.delay}f start_lv={curr.cpu_level} "
-          f"selfplay={args.enable_selfplay} onnx={use_onnx} return_norm={args.use_return_norm}", flush=True)
+    delay_desc = (
+        f"self={args.self_delay if args.self_delay is not None else args.delay}f/"
+        f"opp={args.opp_delay if args.opp_delay is not None else args.delay}f"
+    )
+    print(f"[rl] init={init_path} anchor={active_anchor} cont_dim={ac.actor.encoder.cont_dim} "
+          f"workers={args.workers} matches/upd={args.matches_per_update} delay={delay_desc} "
+          f"start_lv={curr.cpu_level} selfplay={args.enable_selfplay} onnx={use_onnx} "
+          f"adaptive_ent={adaptive_entropy} guard_anchor={guard_anchor_refresh} "
+          f"return_norm={args.use_return_norm}", flush=True)
 
     for upd in range(1, int(args.updates) + 1):
         t0 = time.monotonic()
@@ -610,6 +683,9 @@ def train_rl(args) -> None:
             clip_eps=float(args.clip_eps),
             vf_coef=float(args.vf_coef),
             ent_coef=float(args.ent_coef),
+            adaptive_entropy=adaptive_entropy,
+            ent_coef_btn=ent_coef_btn,
+            ent_coef_main=ent_coef_main,
             kl_coef=kl_coef,
             target_kl=float(args.target_kl),
             grad_clip=float(args.grad_clip),
@@ -619,6 +695,15 @@ def train_rl(args) -> None:
             seed=int(args.seed) + upd,
             device=device,
         )
+        if adaptive_entropy and not value_only:
+            ent_coef_btn = float(np.clip(
+                ent_coef_btn * np.exp(0.35 * (float(args.target_ent_btn) - ppo_m["ent_btn"])),
+                5e-4, 2e-2,
+            ))
+            ent_coef_main = float(np.clip(
+                ent_coef_main * np.exp(0.35 * (float(args.target_ent_main) - ppo_m["ent_main"])),
+                5e-4, 2e-2,
+            ))
 
         if upd == 1:
             print(f"[rl] upd=1 parity check: max|new_logp-old_logp|={ppo_m['max_logp_diff']:.2e} "
@@ -672,6 +757,10 @@ def train_rl(args) -> None:
             "pg_loss": round(ppo_m["pg_loss"], 5),
             "vf_loss": round(ppo_m["vf_loss"], 5),
             "entropy": round(ppo_m["entropy"], 4),
+            "ent_btn": round(ppo_m["ent_btn"], 4),
+            "ent_main": round(ppo_m["ent_main"], 4),
+            "ent_coef_btn": round(ent_coef_btn, 5),
+            "ent_coef_main": round(ent_coef_main, 5),
             "bc_kl": round(ppo_m["bc_kl"], 5),
             "kl_coef": round(kl_coef, 4),
             "approx_kl": round(ppo_m["approx_kl"], 5),
@@ -679,11 +768,17 @@ def train_rl(args) -> None:
             "avg_fps": round(avg_fps, 1),
             "elapsed_s": round(elapsed, 1),
         }
+        ent_str = (
+            f"ent_b={ppo_m['ent_btn']:.3f} ent_m={ppo_m['ent_main']:.3f} "
+            f"cb={ent_coef_btn:.4f} cm={ent_coef_main:.4f}"
+            if adaptive_entropy
+            else f"ent={ppo_m['entropy']:.3f}"
+        )
         print(
             f"[rl] upd={upd:03d} lv={curr.cpu_level} {'VF' if value_only else 'RL'} "
             f"win={wr:.1%} rew={avg_rew:+.2f} dmg={avg_dealt:.0f}/{avg_taken:.0f} "
             f"sd={avg_sd:.2f} off_ad={avg_off_ad:.2f} vf={ppo_m['vf_loss']:.3f} "
-            f"ent={ppo_m['entropy']:.3f} kl={ppo_m['bc_kl']:.4f} fps={avg_fps:.0f} ({elapsed:.1f}s)",
+            f"{ent_str} kl={ppo_m['bc_kl']:.4f} fps={avg_fps:.0f} ({elapsed:.1f}s)",
             flush=True,
         )
         with open(metrics_path, "a", newline="", encoding="utf-8") as f:
@@ -699,6 +794,7 @@ def train_rl(args) -> None:
             from .onnx_policy import export_onnx_atomic
             export_onnx_atomic(ac, actor_onnx_path)
         score = curr.cpu_level * 2.0 + wr * 5.0 - avg_sd * 1.5
+        roll_score = score
         if not value_only:
             recent_scores.append(score)
             roll_score = float(np.mean(recent_scores))
@@ -721,17 +817,30 @@ def train_rl(args) -> None:
                 export_onnx_atomic(ac, snap.with_suffix(".onnx"))
 
         if args.refresh_anchor_every > 0 and upd % int(args.refresh_anchor_every) == 0:
-            anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
-            save_rl_checkpoint(anc, ac, spec_data, update=upd,
-                               total_frames=total_frames, total_matches=total_matches, metrics=row)
-            active_anchor = anc
-            if reanchored:
-                refresh_idx += 1
-            reanchored = True
-            ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
-            ref_actor.eval()
-            next_kl = refresh_kl_sched[min(refresh_idx, len(refresh_kl_sched) - 1)] if refresh_kl_sched else float(args.refresh_kl_coef)
-            print(f"[rl] RE-ANCHORED KL reference -> {active_anchor} (next_kl_coef={next_kl})", flush=True)
+            if guard_anchor_refresh and (value_only or len(recent_scores) < min(3, int(args.updates)) or roll_score <= last_anchor_score):
+                print(
+                    f"[rl] ANCHOR REFRESH SKIPPED at upd={upd:03d} "
+                    f"(roll_score={roll_score:.3f} <= last_anchor_score={last_anchor_score:.3f})",
+                    flush=True,
+                )
+            else:
+                anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
+                save_rl_checkpoint(anc, ac, spec_data, update=upd,
+                                   total_frames=total_frames, total_matches=total_matches, metrics=row)
+                active_anchor = anc
+                if not value_only:
+                    last_anchor_score = roll_score
+                if reanchored:
+                    refresh_idx += 1
+                reanchored = True
+                ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
+                ref_actor.eval()
+                next_kl = refresh_kl_sched[min(refresh_idx, len(refresh_kl_sched) - 1)] if refresh_kl_sched else float(args.refresh_kl_coef)
+                print(
+                    f"[rl] RE-ANCHORED KL reference -> {active_anchor} "
+                    f"(roll_score={roll_score:.3f}, next_kl_coef={next_kl})",
+                    flush=True,
+                )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -766,6 +875,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--snapshot-every", type=int, default=15)
     ap.add_argument("--latest-self-prob", type=float, default=0.25)
     ap.add_argument("--delay", type=int, default=12)
+    ap.add_argument("--self-delay", type=int, default=None, help="optional split delay for self state (e.g. 0)")
+    ap.add_argument("--opp-delay", type=int, default=None, help="optional split delay for opponent state (e.g. 12)")
+    ap.add_argument("--expand-cont-dim", type=int, default=0, help="zero-init expand cont_dim (e.g. 54 for platform features)")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--chunk-len", type=int, default=128)
     ap.add_argument("--gamma", type=float, default=0.997)
@@ -775,6 +887,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--minibatch-chunks", type=int, default=8)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.003)
+    ap.add_argument("--adaptive-entropy", action="store_true", help="use split adaptive entropy controllers for btn and main_stick")
+    ap.add_argument("--target-ent-btn", type=float, default=0.11)
+    ap.add_argument("--target-ent-main", type=float, default=0.21)
+    ap.add_argument("--ent-btn-init", type=float, default=0.004)
+    ap.add_argument("--ent-main-init", type=float, default=0.0015)
+    ap.add_argument("--guard-anchor-refresh", action="store_true", help="only refresh KL anchor when rolling score improves")
     ap.add_argument("--actor-lr", type=float, default=2.5e-5)
     ap.add_argument("--actor-lr-end", type=float, default=None, help="optional LR decay target over final 30%% of updates")
     ap.add_argument("--critic-lr", type=float, default=1e-4)
@@ -803,6 +921,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sd-no-damage-frames", type=int, default=180)
     ap.add_argument("--sd-low-pct-threshold", type=float, default=60.0)
     ap.add_argument("--rew-offstage-ad", type=float, default=-0.25)
+    ap.add_argument("--rew-guard-block", type=float, default=0.0,
+                    help="small CPU-only bonus on entering GUARD_DAMAGE (status 30), e.g. 0.02")
     ap.add_argument("--rew-anti-stall", type=float, default=-0.0002)
     ap.add_argument("--anti-stall-after-frames", type=int, default=300)
     ap.add_argument("--seed", type=int, default=42)

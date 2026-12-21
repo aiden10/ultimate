@@ -45,6 +45,23 @@ from .encoding import (  # noqa: E402
 from .model import UltimateBCModel, load_bc_checkpoint  # noqa: E402
 
 
+def make_split_obs_state(self_state: GameState, opp_state: GameState, self_port: int) -> GameState:
+    """Combine undelayed self player state with delayed opponent player state."""
+    if self_state is opp_state:
+        return self_state
+    p0 = self_state.players[0] if self_port == 0 else opp_state.players[0]
+    p1 = self_state.players[1] if self_port == 1 else opp_state.players[1]
+    return GameState(
+        frame=self_state.frame,
+        match_id=self_state.match_id,
+        match_state=self_state.match_state,
+        stage_id=self_state.stage_id,
+        winner_port=self_state.winner_port,
+        worker_id=self_state.worker_id,
+        players=(p0, p1),
+    )
+
+
 class LiveUltimateAgent:
     """Stateful single-frame policy wrapper carrying GRU ``hx`` and ``prev_action``."""
 
@@ -59,6 +76,8 @@ class LiveUltimateAgent:
         sample_main: bool = True,
         sample_cstick: bool = True,
         reaction_delay_frames: int = 0,
+        self_delay_frames: Optional[int] = None,
+        opp_delay_frames: Optional[int] = None,
     ):
         self.model = model
         self.model.eval()
@@ -69,10 +88,14 @@ class LiveUltimateAgent:
         self.sample_main = bool(sample_main)
         self.sample_cstick = bool(sample_cstick)
         self.reaction_delay_frames = max(0, int(reaction_delay_frames))
+        self.self_delay_frames = self.reaction_delay_frames if self_delay_frames is None else max(0, int(self_delay_frames))
+        self.opp_delay_frames = self.reaction_delay_frames if opp_delay_frames is None else max(0, int(opp_delay_frames))
+        self.include_platforms = int(model.encoder.cont_dim) >= 54
 
         self._hx: Optional[torch.Tensor] = None
         self._match_id: Optional[int] = None
         self._delay_queue: Deque[GameState] = collections.deque()
+        self._opp_delay_queue: Deque[GameState] = collections.deque()
         self._prev_btn: int = spec.btn_pad_idx
         self._prev_main: int = spec.main_pad_idx
         self._prev_cstick: int = spec.cstick_pad_idx
@@ -81,6 +104,7 @@ class LiveUltimateAgent:
         self._hx = None
         self._match_id = match_id
         self._delay_queue.clear()
+        self._opp_delay_queue.clear()
         self._prev_btn = self.spec.btn_pad_idx
         self._prev_main = self.spec.main_pad_idx
         self._prev_cstick = self.spec.cstick_pad_idx
@@ -93,13 +117,26 @@ class LiveUltimateAgent:
         if int(state.match_state) != int(MatchState.IN_GAME):
             return None
 
-        # FIFO observation delay queue (0 for BC, 10-15 for RL / human-like eval).
-        self._delay_queue.append(state)
-        if len(self._delay_queue) <= self.reaction_delay_frames:
-            return ControllerAction(mode=int(ControlMode.OVERRIDE))
-        obs_state = self._delay_queue.popleft()
+        # Split delay (self_delay=0f proprioception, opp_delay=10-12f reaction time) or uniform FIFO.
+        if self.self_delay_frames == self.opp_delay_frames:
+            self._delay_queue.append(state)
+            if len(self._delay_queue) <= self.self_delay_frames:
+                return ControllerAction(mode=int(ControlMode.OVERRIDE))
+            obs_state = self._delay_queue.popleft()
+        else:
+            if self.self_delay_frames == 0:
+                self_st = state
+            else:
+                self._delay_queue.append(state)
+                self_st = self._delay_queue[0] if len(self._delay_queue) <= self.self_delay_frames else self._delay_queue.popleft()
+            if self.opp_delay_frames == 0:
+                opp_st = state
+            else:
+                self._opp_delay_queue.append(state)
+                opp_st = self._opp_delay_queue[0] if len(self._opp_delay_queue) <= self.opp_delay_frames else self._opp_delay_queue.popleft()
+            obs_state = make_split_obs_state(self_st, opp_st, self_port)
 
-        enc = encode_live_frame(obs_state, self_port, self.spec)
+        enc = encode_live_frame(obs_state, self_port, self.spec, include_platforms=self.include_platforms)
         obs = {
             "cont": torch.from_numpy(enc["cont"]).to(self.device).view(1, 1, -1),
             "self_status": torch.tensor([[enc["self_status"]]], dtype=torch.long, device=self.device),
@@ -290,6 +327,8 @@ def run_eval(args) -> Dict[str, float]:
         sample_main=bool(args.sample),
         sample_cstick=bool(args.sample_cstick),
         reaction_delay_frames=int(args.delay),
+        self_delay_frames=args.self_delay,
+        opp_delay_frames=args.opp_delay,
     )
 
     n = int(args.matches)
@@ -416,6 +455,8 @@ def main(argv=None) -> int:
     ap.add_argument("--matches", type=int, default=20)
     ap.add_argument("--seed-base", type=int, default=1001)
     ap.add_argument("--delay", type=int, default=0, help="reaction_delay_frames (0 for BC, 12 for RL)")
+    ap.add_argument("--self-delay", type=int, default=None, help="optional split-delay for self state (e.g. 0)")
+    ap.add_argument("--opp-delay", type=int, default=None, help="optional split-delay for opponent state (e.g. 12)")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--no-sample", dest="sample", action="store_false")
     ap.add_argument("--no-sample-buttons", dest="sample_buttons", action="store_false")

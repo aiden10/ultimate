@@ -33,6 +33,8 @@ def _eval_one(task: Dict[str, Any]) -> Dict[str, Any]:
         temperature=float(task["temperature"]),
         sample_buttons=True, sample_main=True, sample_cstick=True,
         reaction_delay_frames=int(task["delay"]),
+        self_delay_frames=task.get("self_delay"),
+        opp_delay_frames=task.get("opp_delay"),
     )
     agent_port = int(task["agent_port"])
     p1_name = task["fighter"] if agent_port == 0 else task["opponent"]
@@ -93,6 +95,8 @@ def main(argv=None) -> int:
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--stock", type=int, default=3)
     ap.add_argument("--delay", type=int, default=12)
+    ap.add_argument("--self-delay", type=int, default=None)
+    ap.add_argument("--opp-delay", type=int, default=None)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--seed-base", type=int, default=7000)
@@ -114,6 +118,8 @@ def main(argv=None) -> int:
                     "cpu_level": int(args.cpu_level),
                     "stock": int(args.stock),
                     "delay": int(args.delay),
+                    "self_delay": args.self_delay,
+                    "opp_delay": args.opp_delay,
                     "temperature": float(args.temperature),
                     "agent_port": idx % 2,
                     "worker_id": 200 + (idx % int(args.workers)),

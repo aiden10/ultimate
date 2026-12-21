@@ -439,9 +439,37 @@ def save_bc_checkpoint(
     return out
 
 
+def expand_model_cont_dim(model: UltimateBCModel, new_cont_dim: int) -> UltimateBCModel:
+    """Zero-init expand FrameEncoder's first linear layer from old cont_dim -> new_cont_dim.
+
+    Inserts zero columns immediately after the old ``cont`` slice so step-0 outputs match
+    the source checkpoint to exact 0.000000.
+    """
+    old_c = int(model.encoder.cont_dim)
+    new_c = int(new_cont_dim)
+    if new_c <= old_c:
+        return model
+    add = new_c - old_c
+    lin: nn.Linear = model.encoder.proj[0]  # type: ignore[assignment]
+    old_w = lin.weight.data
+    old_b = lin.bias.data
+    new_lin = nn.Linear(lin.in_features + add, lin.out_features, device=old_w.device, dtype=old_w.dtype)
+    with torch.no_grad():
+        new_lin.weight.zero_()
+        new_lin.weight[:, :old_c].copy_(old_w[:, :old_c])
+        new_lin.weight[:, new_c:].copy_(old_w[:, old_c:])
+        new_lin.bias.copy_(old_b)
+    model.encoder.proj[0] = new_lin
+    model.encoder.cont_dim = new_c
+    model.model_config["cont_dim"] = new_c
+    return model
+
+
 def load_bc_checkpoint(
     path: Path | str,
     device: str | torch.device = "cpu",
+    *,
+    expand_cont_dim: Optional[int] = None,
 ) -> Tuple[UltimateBCModel, EncodingSpec, Dict[str, Any]]:
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
     arch = ckpt.get("arch", {})
@@ -455,6 +483,8 @@ def load_bc_checkpoint(
         input_noise_std=0.0,
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
+    if expand_cont_dim is not None and int(expand_cont_dim) > int(model.encoder.cont_dim):
+        expand_model_cont_dim(model, int(expand_cont_dim))
     model.eval()
     spec = EncodingSpec(ckpt["encoding_spec"])
     return model, spec, ckpt
@@ -463,5 +493,5 @@ def load_bc_checkpoint(
 __all__ = [
     "apply_prev_action_span_dropout",
     "FrameEncoder", "GRUTrunk", "ControllerHead", "UltimateBCModel",
-    "save_bc_checkpoint", "load_bc_checkpoint",
+    "expand_model_cont_dim", "save_bc_checkpoint", "load_bc_checkpoint",
 ]

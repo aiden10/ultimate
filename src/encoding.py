@@ -52,6 +52,8 @@ from .constants import LEGAL_STAGES, compute_is_offstage, get_stage_bounds, reso
 
 FIGHTER_CONT_DIM = 20
 CONT_DIM = 48
+PLATFORM_CONT_DIM = 6
+CONT_DIM_PLAT = CONT_DIM + PLATFORM_CONT_DIM  # 54 (zero-init platform expansion)
 CONT_MIRROR_NEGATE_INDICES: Tuple[int, ...] = (0, 2, 11, 20, 22, 31, 40)
 CONT_MIRROR_FLIP_INDICES: Tuple[int, ...] = ()
 INPUT_NOISE_CONT_INDICES: Tuple[int, ...] = (0, 1, 2, 3, 20, 21, 22, 23, 40, 41)
@@ -281,10 +283,52 @@ def _write_fighter_block(
     out[offset + 19] = _clip(_safe_float(ss), 0.0, 60.0) / 30.0
 
 
+def compute_platform_features(
+    sx: float,
+    sy: float,
+    s_on_ground: bool,
+    ox: float,
+    oy: float,
+    o_on_ground: bool,
+    bounds: Mapping[str, Any],
+) -> np.ndarray:
+    """6 mirror-invariant platform geometry features for CONT_DIM 48->54 expansion."""
+    floor_y = float(bounds.get("floor_y", bounds.get("stage_y", 0.0)))
+    plats = bounds.get("platforms") or []
+    is_bf = 1.0 if len(plats) > 0 else 0.0
+    self_on_plat = 1.0 if (s_on_ground and sy > floor_y + 1.0) else 0.0
+    opp_on_plat = 1.0 if (o_on_ground and oy > floor_y + 1.0) else 0.0
+
+    # Nearest edge distance on current or overhead platform containing sx (0 on FD / outside span).
+    plat_dx_edge = 0.0
+    best_dist_y = 1e9
+    surface_y = floor_y
+    for p in plats:
+        xl = float(p["x_left"])
+        xr = float(p["x_right"])
+        py = float(p["y"])
+        if xl <= sx <= xr:
+            if py <= sy + 0.5 and py > surface_y:
+                surface_y = py
+            dy_abs = abs(py - sy)
+            if dy_abs < best_dist_y:
+                best_dist_y = dy_abs
+                plat_dx_edge = min(sx - xl, xr - sx) / 50.0
+
+    height_above_surface = (sy - surface_y) / 100.0
+    opp_above_self_on_plat = 1.0 if (opp_on_plat > 0.5 and oy > sy + 5.0) else 0.0
+    return np.asarray(
+        [self_on_plat, opp_on_plat, plat_dx_edge, height_above_surface, opp_above_self_on_plat, is_bf],
+        dtype=np.float32,
+    )
+
+
 def encode_live_frame(
     state: Any,
     self_port: int,
     spec: EncodingSpec,
+    *,
+    include_platforms: bool = False,
 ) -> Dict[str, Any]:
     """Encode a single live ``libultimate.GameState`` for ``self_port`` (0 or 1).
 
@@ -331,6 +375,12 @@ def encode_live_frame(
     cont[45] = (edge_x - abs(ox)) / 100.0
     cont[46] = (oy - floor_y) / 100.0
     cont[47] = (sy - bottom_blast) / 100.0
+
+    if include_platforms:
+        pf = compute_platform_features(
+            sx, sy, bool(sp.on_ground), ox, oy, bool(op.on_ground), bounds,
+        )
+        cont = np.concatenate([cont, pf], axis=0)
 
     # Quantize to float16 and back so live encoding matches stored shard precision identically.
     cont = cont.astype(np.float16).astype(np.float32)
@@ -547,7 +597,8 @@ def mirror_cont_numpy(cont: np.ndarray) -> np.ndarray:
 
 
 __all__ = [
-    "FIGHTER_CONT_DIM", "CONT_DIM",
+    "FIGHTER_CONT_DIM", "CONT_DIM", "PLATFORM_CONT_DIM", "CONT_DIM_PLAT",
+    "compute_platform_features",
     "CONT_MIRROR_NEGATE_INDICES", "CONT_MIRROR_FLIP_INDICES", "INPUT_NOISE_CONT_INDICES",
     "SELF_OFFSTAGE_IDX", "SELF_PERCENT_IDX", "SELF_STOCKS_IDX", "SELF_Y_IDX",
     "STAGE_ORDER", "STAGE_KEY_TO_IDX", "NUM_STAGES", "NUM_FIGHTER_IDS",
