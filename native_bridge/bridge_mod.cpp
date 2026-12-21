@@ -298,6 +298,9 @@ struct SlotTrack {
     int32_t jump_max = -1;
     bool seen_this_frame = false;
     bool done_this_frame = false;
+    float raw_sub_x = 0.0f;
+    float raw_sub_y = 0.0f;
+    bool has_raw_sub = false;
     FighterState state = {}; /* ctrl/flags captured before scripts; state refreshed at exchange */
 };
 SlotTrack g_slots[SSBU_IPC_NUM_PORTS];
@@ -1075,12 +1078,32 @@ void on_input_get_stick(Ctx* c, void*) {
 }
 
 void on_input_get_sub(Ctx* c, void*) {
+    uint64_t in_obj = c->x[0];
     PortAction act;
-    if (lookup_override_for_input(c->x[0], &act)) {
+    if (lookup_override_for_input(in_obj, &act)) {
         set_q0_floats(c, act.cstick_x, act.cstick_y, 0.0f, 0.0f);
         return;
     }
     if (g_in_sub_orig) g_in_sub_orig(c);
+    float sub[4] = {};
+    std::memcpy(sub, &c->v[0], sizeof(sub));
+    AcquireSRWLockExclusive(&g_lock);
+    for (uint32_t i = 0; i < SSBU_IPC_NUM_PORTS; ++i) {
+        if (in_obj && g_slots[i].in_obj == in_obj) {
+            g_slots[i].raw_sub_x = sub[0];
+            g_slots[i].raw_sub_y = sub[1];
+            g_slots[i].has_raw_sub = true;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if ((sub[0] > 0.25f || sub[0] < -0.25f || sub[1] > 0.25f || sub[1] < -0.25f) &&
+        env_flag_on("SSBU_BRIDGE_LOG_SUB")) {
+        char b[160];
+        std::snprintf(b, sizeof(b), "[bridge] raw_sub in_obj=%#llx sub=(%.3f, %.3f)",
+                      (unsigned long long)in_obj, sub[0], sub[1]);
+        log_msg(b);
+    }
 }
 
 void on_input_get_buttons(Ctx* c, void*) {
@@ -1212,6 +1235,12 @@ void on_frame_line(Ctx* c, void* /*user*/) {
         pt.entry_id = slot;
         pt.seen_this_frame = true;
         read_ctrl_and_flags(c, pt.boma, pt.obj, pt.state);
+        if (pt.has_raw_sub &&
+            pt.state.ctrl.cstick_x == 0.0f && pt.state.ctrl.cstick_y == 0.0f) {
+            pt.state.ctrl.cstick_x = pt.raw_sub_x;
+            pt.state.ctrl.cstick_y = pt.raw_sub_y;
+        }
+        pt.has_raw_sub = false;
     }
 
     if (g_frame_line_orig) g_frame_line_orig(c);
