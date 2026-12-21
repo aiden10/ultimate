@@ -271,6 +271,8 @@ HookOrig g_in_btn_orig = nullptr;
 HookOrig g_in_raw_orig = nullptr;
 HookOrig g_input_update_orig = nullptr;
 HookOrig g_air_kind_orig = nullptr;
+using GetRawRstickFn = int (*)(uint32_t slot, int* rx, int* ry);
+GetRawRstickFn g_get_raw_rstick = nullptr;
 SRWLOCK g_lock = SRWLOCK_INIT;
 
 HANDLE g_pipe = INVALID_HANDLE_VALUE;
@@ -307,6 +309,8 @@ struct SlotTrack {
     uint32_t upd_calls = 0;
     uint32_t upd_p40_nz = 0;
     uint32_t upd_p50_nz = 0;
+    uint32_t rstick_nz = 0;
+    float rstick_max = 0.0f;
     FighterState state = {}; /* ctrl/flags captured before scripts; state refreshed at exchange */
 };
 SlotTrack g_slots[SSBU_IPC_NUM_PORTS];
@@ -1008,10 +1012,10 @@ void exchange_ipc_frame(Ctx* c, bool refresh_state = true) {
             log_msg(wbuf);
             char sbuf[256];
             std::snprintf(sbuf, sizeof(sbuf),
-                          "[bridge] sub_diag p0(sub=%u/%u upd=%u p40=%u p50=%u) p1(sub=%u/%u upd=%u p40=%u p50=%u) unmatched=%u",
-                          g_slots[0].sub_nz, g_slots[0].sub_calls, g_slots[0].upd_calls, g_slots[0].upd_p40_nz, g_slots[0].upd_p50_nz,
-                          g_slots[1].sub_nz, g_slots[1].sub_calls, g_slots[1].upd_calls, g_slots[1].upd_p40_nz, g_slots[1].upd_p50_nz,
-                          g_slots[0].sub_unmatched);
+                          "[bridge] rstick_diag api=%d p0(nz=%u max=%.3f) p1(nz=%u max=%.3f)",
+                          g_get_raw_rstick ? 1 : 0,
+                          g_slots[0].rstick_nz, g_slots[0].rstick_max,
+                          g_slots[1].rstick_nz, g_slots[1].rstick_max);
             log_msg(sbuf);
         }
     }
@@ -1278,6 +1282,27 @@ void on_frame_line(Ctx* c, void* /*user*/) {
         pt.entry_id = slot;
         pt.seen_this_frame = true;
         read_ctrl_and_flags(c, pt.boma, pt.obj, pt.state);
+        if (g_get_raw_rstick) {
+            int rx = 0, ry = 0;
+            if (g_get_raw_rstick(static_cast<uint32_t>(slot), &rx, &ry)) {
+                float rfx = static_cast<float>(rx) / 32767.0f;
+                float rfy = static_cast<float>(ry) / 32767.0f;
+                if (rfx > 1.0f) rfx = 1.0f; else if (rfx < -1.0f) rfx = -1.0f;
+                if (rfy > 1.0f) rfy = 1.0f; else if (rfy < -1.0f) rfy = -1.0f;
+                float am = (rfx < 0.0f ? -rfx : rfx);
+                float amy = (rfy < 0.0f ? -rfy : rfy);
+                if (amy > am) am = amy;
+                if (am > pt.rstick_max) pt.rstick_max = am;
+                if (am > 0.2f) pt.rstick_nz += 1;
+                bool is_override = g_has_next_action &&
+                                   g_next_action.players[slot].mode == SSBU_CTRL_OVERRIDE;
+                if (!is_override &&
+                    pt.state.ctrl.cstick_x == 0.0f && pt.state.ctrl.cstick_y == 0.0f) {
+                    pt.state.ctrl.cstick_x = rfx;
+                    pt.state.ctrl.cstick_y = rfy;
+                }
+            }
+        }
         if (pt.has_raw_sub &&
             pt.state.ctrl.cstick_x == 0.0f && pt.state.ctrl.cstick_y == 0.0f) {
             pt.state.ctrl.cstick_x = pt.raw_sub_x;
@@ -1335,6 +1360,12 @@ extern "C" MOD_EXPORT void mod_init(const HookApi* api) {
     if (env_flag_on("SSBU_FFW"))              g_base_flags |= SSBU_STATE_FLAG_FAST_FORWARD;
     if (env_flag_on("SSBU_NORMALIZE_AMIIBO")) g_base_flags |= SSBU_STATE_FLAG_NORMALIZED_AMIIBO;
 
+    HMODULE self = GetModuleHandleA(nullptr);
+    if (self) {
+        g_get_raw_rstick = reinterpret_cast<GetRawRstickFn>(
+            GetProcAddress(self, "ssbu_rt_get_raw_rstick"));
+    }
+
     int frame_id = api->install_name(kSymFrameLine, on_frame_line, nullptr, &g_frame_line_orig);
     if (!frame_id) {
         char buf[256];
@@ -1353,8 +1384,8 @@ extern "C" MOD_EXPORT void mod_init(const HookApi* api) {
 
     char buf[420];
     std::snprintf(buf, sizeof(buf),
-                  "[bridge] initialized (worker=%u, pipe=%s, flags=0x%x, hooks frame=%d exec=%d end=%d stick=%d sub=%d btn=%d raw=%d update=%d air=%d)",
-                  g_worker_id, g_pipe_name, g_base_flags, frame_id, exec_id, end_id,
+                  "[bridge] initialized (worker=%u, pipe=%s, flags=0x%x, rstick_api=%d, hooks frame=%d exec=%d end=%d stick=%d sub=%d btn=%d raw=%d update=%d air=%d)",
+                  g_worker_id, g_pipe_name, g_base_flags, g_get_raw_rstick ? 1 : 0, frame_id, exec_id, end_id,
                   stick_id, sub_id, btn_id, raw_id, update_id, airkind_id);
     log_msg(buf);
 }
