@@ -249,6 +249,11 @@ def train(args) -> Dict[str, float]:
             span_dropout_max=int(args.span_dropout_max),
             input_noise_std=input_noise_std,
         ).to(device)
+    if float(args.cstick_loss_weight) == 0.0:
+        # Pin unused c_stick_head strictly neutral so random logits never trigger ATTACK overrides live.
+        with torch.no_grad():
+            model.head.cstick_head[-1].weight.zero_()
+            model.head.cstick_head[-1].bias.copy_(torch.tensor([10.0, -10.0, -10.0, -10.0, -10.0], device=device))
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[train] params={n_params:,} hidden={model.hidden_dim} device={device} "
