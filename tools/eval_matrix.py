@@ -147,6 +147,11 @@ def main(argv=None) -> int:
             "off_ad_m": float(np.mean([x["offstage_ad_per_min"] for x in rs])),
             "on_ad_m": float(np.mean([x["onstage_ad_per_min"] for x in rs])),
             "btn_rate": float(np.mean([x["btn_press_rate"] for x in rs])),
+            "guard_pct": float(np.mean([x.get("guard_pct", 0.0) for x in rs])),
+            "atk_air_pct": float(np.mean([x.get("atk_air_pct", 0.0) for x in rs])),
+            "spec_lw_pct": float(np.mean([x.get("spec_lw_pct", 0.0) for x in rs])),
+            "s3_pct": float(np.mean([x.get("s3_pct", 0.0) for x in rs])),
+            "s4_pct": float(np.mean([x.get("s4_pct", 0.0) for x in rs])),
         }
 
     overall = _agg(results)
@@ -163,7 +168,9 @@ def main(argv=None) -> int:
 
     print(f"\n[matrix] OVERALL ({overall['n']} matches in {time.monotonic()-t0:.1f}s vs Lv.{args.cpu_level}, delay={args.delay}f):")
     print(f"  win={overall['win']:.1%} dmg={overall['dmg_dealt']:.1f}/{overall['dmg_taken']:.1f} ({overall['ratio']:.2f}x) "
-          f"sd={overall['sds']:.2f} off_ad={overall['off_ad_m']:.2f} on_ad={overall['on_ad_m']:.2f} btn={overall['btn_rate']:.3f}")
+          f"sd={overall['sds']:.2f} off_ad={overall['off_ad_m']:.2f} on_ad={overall['on_ad_m']:.2f} btn={overall['btn_rate']:.3f} "
+          f"grd={overall['guard_pct']:.2f}% air={overall['atk_air_pct']:.2f}% sp_lw={overall['spec_lw_pct']:.2f}% "
+          f"s3={overall['s3_pct']:.2f}% s4={overall['s4_pct']:.2f}%")
     print("[matrix] BY OPPONENT:")
     for k, a in by_opp.items():
         print(f"  {k:>7}: n={a['n']} win={a['win']:.1%} dmg={a['dmg_dealt']:.1f}/{a['dmg_taken']:.1f} ({a['ratio']:.2f}x) sd={a['sds']:.2f} off_ad={a['off_ad_m']:.2f}")

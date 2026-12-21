@@ -149,6 +149,11 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
     offstage_ad = 0
     onstage_ad = 0
     btn_press_frames = 0
+    guard_frames = 0
+    atk_air_frames = 0
+    spec_lw_frames = 0
+    s3_frames = 0
+    s4_frames = 0
     last_dmg_frame = -10**9
     prev_self_st = -1
     prev_self_stk = int(ig[0].players[agent_port].stocks)
@@ -167,6 +172,17 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
             last_dmg_frame = i
         if int(sp.ctrl.buttons) != 0:
             btn_press_frames += 1
+        sid = int(sp.status_id)
+        if sid == 28:
+            guard_frames += 1
+        elif sid == 54:
+            atk_air_frames += 1
+        elif sid == 479:
+            spec_lw_frames += 1
+        elif sid == 45:
+            s3_frames += 1
+        elif sid == 48:
+            s4_frames += 1
 
         offstage = compute_is_offstage(sp, s.stage_id)
         if int(sp.status_id) == ESCAPE_AIR_STATUS_ID and prev_self_st != ESCAPE_AIR_STATUS_ID:
@@ -201,6 +217,11 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
         "offstage_ad_per_min": offstage_ad / minutes,
         "onstage_ad_per_min": onstage_ad / minutes,
         "btn_press_rate": btn_press_frames / max(1, len(ig)),
+        "guard_pct": 100.0 * guard_frames / max(1, len(ig)),
+        "atk_air_pct": 100.0 * atk_air_frames / max(1, len(ig)),
+        "spec_lw_pct": 100.0 * spec_lw_frames / max(1, len(ig)),
+        "s3_pct": 100.0 * s3_frames / max(1, len(ig)),
+        "s4_pct": 100.0 * s4_frames / max(1, len(ig)),
     }
 
 

@@ -393,6 +393,8 @@ def collect_episode_worker(
     connect_timeout: float = 180.0,
     read_timeout: float = 60.0,
     use_return_norm: bool = False,
+    actor_onnx_path: Optional[str] = None,
+    opp_onnx_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run one headless SSBU rollout match in a worker process and return GAE chunks + stats."""
     torch.set_num_threads(1)
@@ -402,21 +404,43 @@ def collect_episode_worker(
     ref_actor, _ref_spec, _ = load_bc_checkpoint(ref_ckpt_path, device="cpu")
     ref_actor.eval()
 
+    ort_actor = None
+    if actor_onnx_path and Path(actor_onnx_path).is_file():
+        from .onnx_policy import OnnxStepPolicy
+        ort_actor = OnnxStepPolicy(
+            actor_onnx_path, num_layers=ac.actor.num_layers, hidden_dim=ac.actor.hidden_dim,
+            intra_threads=1, seed=int(match_spec.seed) * 31 + int(match_spec.worker_id),
+        )
+
     opp_agent: Optional[LiveUltimateAgent] = None
+    opp_ort = None
+    opp_ort_hx = None
+    opp_delay_q: Deque[GameState] = collections.deque()
+    opp_prev_b = spec.btn_pad_idx
+    opp_prev_m = spec.main_pad_idx
+    opp_prev_c = spec.cstick_pad_idx
     opp_port = 1 - int(match_spec.agent_port)
     p1_type = "cpu"
     p2_type = "cpu"
     if match_spec.opponent_type == "selfplay":
         if not match_spec.opponent_ckpt:
             raise ValueError("selfplay opponent requires opponent_ckpt")
-        opp_model, opp_spec, _ = load_bc_checkpoint(match_spec.opponent_ckpt, device="cpu")
-        opp_agent = LiveUltimateAgent(
-            opp_model, opp_spec,
-            device="cpu",
-            temperature=match_spec.temperature,
-            sample_buttons=True, sample_main=True, sample_cstick=True,
-            reaction_delay_frames=match_spec.reaction_delay_frames,
-        )
+        if opp_onnx_path and Path(opp_onnx_path).is_file():
+            from .onnx_policy import OnnxStepPolicy
+            opp_ort = OnnxStepPolicy(
+                opp_onnx_path, num_layers=ac.actor.num_layers, hidden_dim=ac.actor.hidden_dim,
+                intra_threads=1, seed=int(match_spec.seed) * 17 + 7,
+            )
+            opp_ort_hx = opp_ort.init_hidden()
+        else:
+            opp_model, opp_spec, _ = load_bc_checkpoint(match_spec.opponent_ckpt, device="cpu")
+            opp_agent = LiveUltimateAgent(
+                opp_model, opp_spec,
+                device="cpu",
+                temperature=match_spec.temperature,
+                sample_buttons=True, sample_main=True, sample_cstick=True,
+                reaction_delay_frames=match_spec.reaction_delay_frames,
+            )
         # Override opponent slot via IPC (human slot avoids CPU AI interfering).
         if opp_port == 0:
             p1_type = "human"
@@ -449,6 +473,7 @@ def collect_episode_worker(
     tracker = RewardTracker(reward_cfg, match_spec.agent_port)
     delay_q: Deque[GameState] = collections.deque()
     hx = ac.init_hidden(1, "cpu")
+    ort_hx = ort_actor.init_hidden() if ort_actor is not None else None
     prev_btn = spec.btn_pad_idx
     prev_main = spec.main_pad_idx
     prev_cs = spec.cstick_pad_idx
@@ -480,7 +505,8 @@ def collect_episode_worker(
     t0 = time.monotonic()
 
     def _policy(st: GameState) -> Optional[Controller]:
-        nonlocal hx, prev_btn, prev_main, prev_cs, pending_step, winner_port, last_ig_state, ig_count
+        nonlocal hx, ort_hx, opp_ort_hx, opp_prev_b, opp_prev_m, opp_prev_c
+        nonlocal prev_btn, prev_main, prev_cs, pending_step, winner_port, last_ig_state, ig_count
         ms = int(st.match_state)
         if ms == int(MatchState.RESULTS):
             winner_port = int(st.winner_port) if int(st.winner_port) in (0, 1) else None
@@ -508,11 +534,18 @@ def collect_episode_worker(
         else:
             obs_state = delay_q.popleft()
             enc = encode_live_frame(obs_state, match_spec.agent_port, spec)
-            obs_t = _obs_dict_to_tensors(enc, prev_btn, prev_main, prev_cs)
-            hx_before = hx[:, 0, :].numpy().copy()
-            b_idx, m_idx, c_idx, logp, val, hx = ac.act_step_rl(
-                obs_t, hx, temperature=match_spec.temperature,
-            )
+            if ort_actor is not None and ort_hx is not None:
+                hx_before = ort_hx[:, 0, :].copy()
+                b_idx, m_idx, c_idx, logp, val, ort_hx = ort_actor.act_step_rl(
+                    enc, prev_btn, prev_main, prev_cs, ort_hx,
+                    temperature=match_spec.temperature,
+                )
+            else:
+                obs_t = _obs_dict_to_tensors(enc, prev_btn, prev_main, prev_cs)
+                hx_before = hx[:, 0, :].numpy().copy()
+                b_idx, m_idx, c_idx, logp, val, hx = ac.act_step_rl(
+                    obs_t, hx, temperature=match_spec.temperature,
+                )
 
             buf_cont.append(enc["cont"])
             buf_ss.append(enc["self_status"])
@@ -546,7 +579,26 @@ def collect_episode_worker(
 
         ctrl = Controller()
         ctrl.set(match_spec.agent_port, learner_act)
-        if opp_agent is not None:
+        if opp_ort is not None and opp_ort_hx is not None:
+            opp_delay_q.append(st)
+            if len(opp_delay_q) <= match_spec.reaction_delay_frames:
+                ctrl.set(opp_port, ControllerAction(mode=int(ControlMode.OVERRIDE)))
+            else:
+                o_obs = opp_delay_q.popleft()
+                o_enc = encode_live_frame(o_obs, opp_port, spec)
+                ob, om, oc, _, _, opp_ort_hx = opp_ort.act_step_rl(
+                    o_enc, opp_prev_b, opp_prev_m, opp_prev_c, opp_ort_hx,
+                    temperature=match_spec.temperature,
+                )
+                opp_prev_b, opp_prev_m, opp_prev_c = ob, om, oc
+                ob_mask = spec.decode_button_combo(ob)
+                osx, osy = spec.decode_main_stick(om)
+                ocx, ocy = CSTICK_CLASS_TO_XY[oc]
+                ctrl.set(opp_port, ControllerAction(
+                    mode=int(ControlMode.OVERRIDE),
+                    buttons=ob_mask, stick_x=osx, stick_y=osy, cstick_x=ocx, cstick_y=ocy,
+                ))
+        elif opp_agent is not None:
             o_act = opp_agent.step(st, self_port=opp_port)
             if o_act is not None:
                 ctrl.set(opp_port, o_act)

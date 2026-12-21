@@ -374,6 +374,29 @@ def _build_rollout_specs(
     stages: List[str],
     rng: random.Random,
 ) -> List[MatchSpec]:
+    exploiter_target = str(getattr(args, "exploiter_target", "") or "").strip()
+    if exploiter_target:
+        # Step 5 exploiter loop: 100% of rollouts against frozen target checkpoint.
+        specs: List[MatchSpec] = []
+        for i in range(n):
+            specs.append(MatchSpec(
+                worker_id=int(args.worker_base_id) + (i % int(args.workers)),
+                fighter=args.fighter,
+                opponent=args.fighter,
+                stage=rng.choice(stages),
+                opponent_type="selfplay",
+                opponent_ckpt=exploiter_target,
+                cpu_level=curr.cpu_level,
+                stock=int(args.stock),
+                time_minutes=int(args.time_minutes),
+                seed=int(args.seed_base) + update * 100 + i,
+                agent_port=i % 2,
+                reaction_delay_frames=int(args.delay),
+                temperature=float(args.temperature),
+            ))
+        rng.shuffle(specs)
+        return specs
+
     n = int(args.matches_per_update)
     sp_frac = curr.selfplay_fraction(float(args.selfplay_frac)) if (args.enable_selfplay and len(pool.entries) > 0) else 0.0
     n_sp = int(round(n * sp_frac)) if sp_frac > 0.0 else 0
@@ -456,6 +479,9 @@ def train_rl(args) -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     latest_path = ckpt_dir / "rl_league_latest.pt"
     best_path = ckpt_dir / "rl_league_best.pt"
+    use_onnx = bool(getattr(args, "use_onnx", False))
+    onnx_dir = ckpt_dir / "onnx_cache"
+    actor_onnx_path: Optional[Path] = (onnx_dir / "actor_latest.onnx") if use_onnx else None
     active_anchor = anchor_path
     reanchored = bool(args.anchor_ckpt and Path(args.anchor_ckpt).resolve() != Path(args.init_ckpt).resolve())
     refresh_kl_sched = [float(x.strip()) for x in str(getattr(args, "refresh_kl_schedule", "") or "").split(",") if x.strip()]
@@ -463,6 +489,7 @@ def train_rl(args) -> None:
     lv7_hist_wins: Deque[float] = collections.deque(maxlen=20)
     lv7_hist_sds: Deque[float] = collections.deque(maxlen=20)
     stage2_levels = str(getattr(args, "cpu_levels_stage2", "") or "").strip()
+    stage2_sp_frac = float(getattr(args, "selfplay_frac_stage2", -1.0))
     ramped_stage2 = False
     base_actor_lr = float(args.actor_lr)
     end_actor_lr = float(args.actor_lr_end) if getattr(args, "actor_lr_end", None) is not None else base_actor_lr
@@ -485,10 +512,15 @@ def train_rl(args) -> None:
     opp_stats: Dict[str, Dict[str, float]] = {}
 
     save_rl_checkpoint(latest_path, ac, spec_data, update=0, total_frames=0, total_matches=0)
+    if actor_onnx_path is not None:
+        from .onnx_policy import export_onnx_atomic
+        export_onnx_atomic(ac, actor_onnx_path)
+    if args.enable_selfplay and len(pool.entries) == 0 and getattr(args, "seed_pool_from_init", False):
+        pool.add_snapshot(init_path, 0, tag=str(getattr(args, "run_tag", "") or "init"))
 
     print(f"[rl] init={init_path} anchor={active_anchor} workers={args.workers} "
           f"matches/upd={args.matches_per_update} delay={args.delay}f start_lv={curr.cpu_level} "
-          f"selfplay={args.enable_selfplay} return_norm={args.use_return_norm}", flush=True)
+          f"selfplay={args.enable_selfplay} onnx={use_onnx} return_norm={args.use_return_norm}", flush=True)
 
     for upd in range(1, int(args.updates) + 1):
         t0 = time.monotonic()
@@ -526,6 +558,8 @@ def train_rl(args) -> None:
                     gamma=float(args.gamma),
                     gae_lambda=float(args.gae_lambda),
                     use_return_norm=bool(args.use_return_norm),
+                    actor_onnx_path=str(actor_onnx_path) if actor_onnx_path is not None else None,
+                    opp_onnx_path=str(actor_onnx_path) if (actor_onnx_path is not None and ms.opponent_type == "selfplay" and ms.opponent_ckpt == str(latest_path.resolve())) else None,
                 ))
                 for ms in match_specs
             ]
@@ -600,8 +634,11 @@ def train_rl(args) -> None:
                 lv7_sd = sum(lv7_hist_sds) / max(1, len(lv7_hist_sds))
                 if lv7_wr >= 0.55 and lv7_sd <= 0.40:
                     args.cpu_levels = stage2_levels
+                    if stage2_sp_frac >= 0.0:
+                        args.selfplay_frac = stage2_sp_frac
                     ramped_stage2 = True
-                    print(f"[rl] MIXED LEAGUE RAMP -> cpu_levels={stage2_levels} (lv7_wr={lv7_wr:.1%}, lv7_sd={lv7_sd:.2f})", flush=True)
+                    print(f"[rl] MIXED LEAGUE RAMP -> cpu_levels={stage2_levels} sp_frac={args.selfplay_frac:.2f} "
+                          f"(lv7_wr={lv7_wr:.1%}, lv7_sd={lv7_sd:.2f})", flush=True)
         else:
             promoted, newly_sat = curr.step_update()
             if promoted:
@@ -647,6 +684,9 @@ def train_rl(args) -> None:
 
         save_rl_checkpoint(latest_path, ac, spec_data, update=upd,
                            total_frames=total_frames, total_matches=total_matches, metrics=row)
+        if actor_onnx_path is not None:
+            from .onnx_policy import export_onnx_atomic
+            export_onnx_atomic(ac, actor_onnx_path)
         score = curr.cpu_level * 2.0 + wr * 5.0 - avg_sd * 1.5
         if not value_only:
             recent_scores.append(score)
@@ -700,7 +740,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--start-cpu-level", type=int, default=5)
     ap.add_argument("--cpu-levels", default="", help="optional comma-separated mixed CPU levels (e.g. '7,7,7,9')")
     ap.add_argument("--cpu-levels-stage2", default="", help="optional stage-2 mixed levels (e.g. '7,9') after lv7>=55%% & sd<=0.4")
+    ap.add_argument("--selfplay-frac-stage2", type=float, default=-1.0, help="optional stage-2 selfplay_frac at ramp (e.g. 0.75)")
     ap.add_argument("--cpu-ramp-after", type=int, default=25)
+    ap.add_argument("--exploiter-target", default="", help="frozen checkpoint path for 100%% exploiter RL cycle")
+    ap.add_argument("--use-onnx", action="store_true", help="export & run single-call ONNX Runtime inference in rollout workers")
+    ap.add_argument("--seed-pool-from-init", action="store_true", help="seed empty PFSP pool with init_ckpt at update 0")
     ap.add_argument("--run-tag", default="", help="optional tag prefix for PFSP snapshot filenames")
     ap.add_argument("--enable-selfplay", action="store_true")
     ap.add_argument("--selfplay-frac", type=float, default=0.25)
