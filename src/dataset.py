@@ -32,6 +32,8 @@ class UltimateSequenceStore:
         if not shard_paths:
             raise ValueError("UltimateSequenceStore requires at least one shard path")
         chunks: Dict[str, List[torch.Tensor]] = {k: [] for k in self.ARRAY_KEYS}
+        chunks["sample_weight"] = []
+        chunks["btn_weight"] = []
         starts: List[Tuple[int, int]] = []
         offset = 0
         self.model_config: Dict[str, int] = {}
@@ -41,14 +43,23 @@ class UltimateSequenceStore:
             if not self.model_config and isinstance(blob.get("meta"), dict):
                 self.model_config = dict(blob["meta"].get("model_config", {}))
             rs = blob["replay_starts"].to(torch.int64).tolist()
+            n_sp = int(rs[-1])
             for k in self.ARRAY_KEYS:
                 chunks[k].append(blob[k])
+            if "sample_weight" in blob:
+                chunks["sample_weight"].append(blob["sample_weight"].to(torch.float32))
+            else:
+                chunks["sample_weight"].append(torch.ones((n_sp,), dtype=torch.float32))
+            if "btn_weight" in blob:
+                chunks["btn_weight"].append(blob["btn_weight"].to(torch.float32))
+            else:
+                chunks["btn_weight"].append(torch.ones((n_sp,), dtype=torch.float32))
             for i in range(len(rs) - 1):
                 s = offset + int(rs[i])
                 e = offset + int(rs[i + 1])
                 if e > s:
                     starts.append((s, e))
-            offset += int(rs[-1])
+            offset += n_sp
             del blob
 
         self.data: Dict[str, torch.Tensor] = {k: torch.cat(v, dim=0) for k, v in chunks.items()}
@@ -204,6 +215,8 @@ class StatefulSequenceLoader:
             tgt_main = torch.zeros((b, L), dtype=torch.long)
             tgt_cstick = torch.zeros((b, L), dtype=torch.long)
             loss_mask = torch.zeros((b, L), dtype=torch.float32)
+            sample_weight = torch.ones((b, L), dtype=torch.float32)
+            btn_weight = torch.ones((b, L), dtype=torch.float32)
             resets = torch.zeros((b,), dtype=torch.bool)
             mirror_mask = torch.zeros((b,), dtype=torch.bool)
 
@@ -237,6 +250,8 @@ class StatefulSequenceLoader:
                     bi = min(take, self.burn_in_frames)
                     vm[:bi] = 0.0
                 loss_mask[i, :take] = vm
+                sample_weight[i, :take] = data["sample_weight"][pos:end_pos].to(torch.float32)
+                btn_weight[i, :take] = data["btn_weight"][pos:end_pos].to(torch.float32)
 
                 if end_pos >= e:
                     _assign(i)
@@ -259,6 +274,8 @@ class StatefulSequenceLoader:
                 "tgt_main": tgt_main.to(self.device),
                 "tgt_cstick": tgt_cstick.to(self.device),
                 "loss_mask": loss_mask.to(self.device),
+                "sample_weight": sample_weight.to(self.device),
+                "btn_weight": btn_weight.to(self.device),
                 "resets": resets.to(self.device),
                 "mirror_mask": mirror_mask.to(self.device),
             }

@@ -121,11 +121,60 @@ def convert_split(
     shard_size_matches: int = 50,
     mask_sd_frames: int = 120,
     sd_mask_max_percent: float = 45.0,
+    balance_opponents: bool = False,
+    counterplay_weight: float = 0.30,
 ) -> List[Dict[str, Any]]:
     # Clear old shards for this split before writing fresh ones.
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("shard_*.pt"):
         old.unlink()
+
+    # Pass 1 (optional): compute per-trajectory matchup-balanced sample weights so
+    # counter-play (dagger) dittos don't drown out weaker non-ditto matchups.
+    traj_entries: List[Tuple[Path, int, str, bool]] = []
+    for path in paths:
+        with np.load(path, allow_pickle=False) as npz:
+            meta = json.loads(str(np.asarray(npz["meta_json"]).item()))
+        fnames = [str(x).lower() for x in meta.get("fighter_names", ["", ""])]
+        dagger_port = meta.get("dagger_cpu_port")
+        is_cp = dagger_port in (0, 1)
+        if is_cp:
+            ports = [int(dagger_port)]
+        elif target_fighter:
+            ports = [i for i in (0, 1) if fnames[i] == target_fighter.lower()]
+        else:
+            ports = [0, 1]
+        for port in ports:
+            opp_name = fnames[1 - port] if len(fnames) == 2 else ""
+            traj_entries.append((path, port, opp_name, is_cp))
+
+    weight_lookup: Dict[Tuple[Path, int], float] = {}
+    if balance_opponents and traj_entries:
+        from collections import defaultdict
+        raw_sum: Dict[str, float] = defaultdict(float)
+        for _p, _port, opp_name, is_cp in traj_entries:
+            raw_sum[opp_name] += float(counterplay_weight) if is_cp else 1.0
+        n_opps = max(1, len(raw_sum))
+        target_per_opp = float(len(traj_entries)) / float(n_opps)
+        eff_share: Dict[str, float] = defaultdict(float)
+        cp_share = 0.0
+        for p, port, opp_name, is_cp in traj_entries:
+            base = float(counterplay_weight) if is_cp else 1.0
+            w = base * (target_per_opp / max(1e-9, raw_sum[opp_name]))
+            weight_lookup[(p, port)] = w
+            eff_share[opp_name] += w
+            if is_cp:
+                cp_share += w
+        tot_w = max(1e-9, sum(eff_share.values()))
+        print(
+            f"[collect_bc] balanced weights ({split}): "
+            + ", ".join(f"{k}={100.0 * v / tot_w:.1f}%" for k, v in sorted(eff_share.items()))
+            + f" (counterplay={100.0 * cp_share / tot_w:.1f}%)",
+            flush=True,
+        )
+    elif float(counterplay_weight) != 1.0:
+        for p, port, _opp_name, is_cp in traj_entries:
+            weight_lookup[(p, port)] = float(counterplay_weight) if is_cp else 1.0
 
     metas: List[Dict[str, Any]] = []
     buf: List[Dict[str, np.ndarray]] = []
@@ -142,26 +191,24 @@ def convert_split(
         match_count = 0
         shard_idx += 1
 
+    ports_by_path: Dict[Path, List[int]] = {}
+    for p, port, _opp, _cp in traj_entries:
+        ports_by_path.setdefault(p, []).append(port)
+
     for path in paths:
+        ports = ports_by_path.get(path)
+        if not ports:
+            continue
         with np.load(path, allow_pickle=False) as npz:
             ep = {k: npz[k] for k in npz.files}
-        meta = json.loads(str(np.asarray(ep["meta_json"]).item()))
-        fnames = [str(x).lower() for x in meta.get("fighter_names", ["", ""])]
-        dagger_port = meta.get("dagger_cpu_port")
-        if dagger_port in (0, 1):
-            ports = [int(dagger_port)]
-        elif target_fighter:
-            ports = [i for i in (0, 1) if fnames[i] == target_fighter.lower()]
-            if not ports:
-                continue  # skip matches without target fighter
-        else:
-            ports = [0, 1]
         for port in ports:
             tr = encode_episode_for_port(
                 ep, port, spec,
                 mask_sd_frames=mask_sd_frames,
                 sd_mask_max_percent=sd_mask_max_percent,
             )
+            sw = float(weight_lookup.get((path, port), 1.0))
+            tr["sample_weight"] = np.full((tr["cont"].shape[0],), sw, dtype=np.float32)
             buf.append(tr)
         match_count += 1
         if match_count >= int(shard_size_matches):
@@ -184,6 +231,10 @@ def main(argv=None) -> int:
     ap.add_argument("--shard-size-matches", type=int, default=50)
     ap.add_argument("--mask-sd-frames", type=int, default=120)
     ap.add_argument("--sd-mask-max-percent", type=float, default=45.0)
+    ap.add_argument("--balance-opponents", action="store_true",
+                    help="weight train trajectories equally per opponent (20%% each for 5 matchups)")
+    ap.add_argument("--counterplay-weight", type=float, default=1.0,
+                    help="relative weight for dagger counter-play trajectories (e.g. 0.30)")
     args = ap.parse_args(argv)
 
     spec = EncodingSpec.load(args.clusters)
@@ -203,6 +254,8 @@ def main(argv=None) -> int:
         shard_size_matches=args.shard_size_matches,
         mask_sd_frames=args.mask_sd_frames,
         sd_mask_max_percent=args.sd_mask_max_percent,
+        balance_opponents=bool(args.balance_opponents),
+        counterplay_weight=float(args.counterplay_weight),
     )
     val_metas = convert_split(
         val_paths, args.out_dir / "val_shards", spec,

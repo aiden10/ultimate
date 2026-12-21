@@ -38,10 +38,31 @@ if str(AI_ROOT) not in sys.path:
 from libultimate.replay import get_meta, load_raw_episode  # noqa: E402
 from .collect_bc import _save_shard  # noqa: E402
 from .dataset import StatefulSequenceLoader, UltimateSequenceStore, list_shards  # noqa: E402
-from .encoding import DEFAULT_CLUSTERS_PATH, EncodingSpec, encode_episode_for_port  # noqa: E402
+from .encoding import (  # noqa: E402
+    BTN_ATTACK,
+    BTN_GRAB,
+    BTN_GUARD,
+    BTN_SPECIAL,
+    DEFAULT_CLUSTERS_PATH,
+    SELF_OFFSTAGE_IDX,
+    EncodingSpec,
+    encode_episode_for_port,
+)
 from .model import load_bc_checkpoint, save_bc_checkpoint  # noqa: E402
 from .rl_model import UltimateActorCritic, forward_bc_reference_logits  # noqa: E402
 from .train import _lr_at_step, compute_bc_loss, compute_frame_weights, evaluate  # noqa: E402
+
+
+def _cardinal_tilt_clusters(spec: EncodingSpec) -> Dict[int, int]:
+    """Nearest half-radius cardinal stick cluster (r=0.55) for C-stick classes 1..4."""
+    targets = {
+        1: np.asarray([0.55, 0.0], dtype=np.float32),   # Right
+        2: np.asarray([0.0, 0.55], dtype=np.float32),   # Up
+        3: np.asarray([-0.55, 0.0], dtype=np.float32),  # Left
+        4: np.asarray([0.0, -0.55], dtype=np.float32),  # Down
+    }
+    centroids = np.asarray(spec.stick_centroids, dtype=np.float32)
+    return {c: int(np.argmin(np.linalg.norm(centroids - xy, axis=1))) for c, xy in targets.items()}
 
 
 def build_human_shard(
@@ -53,12 +74,20 @@ def build_human_shard(
     repeat: int = 1,
     mask_sd_frames: int = 120,
     sd_mask_max_percent: float = 45.0,
+    offstage_grd_weight: float = 0.0,
+    airborne_grd_weight: float = 0.2,
+    canonicalize_grounded_cstick: bool = True,
+    sample_weight: float = 1.0,
 ) -> Optional[Dict]:
     """Encode human-port trajectories from ``human_dir/*.npz`` into one shard."""
     paths = sorted(Path(human_dir).glob("*.npz"))
     if not paths:
         return None
+    tilt_clusters = _cardinal_tilt_clusters(spec) if canonicalize_grounded_cstick else {}
     trajs: List[Dict[str, np.ndarray]] = []
+    n_folded_tilts = 0
+    n_off_grd_masked = 0
+    n_air_grd_downw = 0
     for p in paths:
         ep = load_raw_episode(p)
         meta = get_meta(ep)
@@ -70,17 +99,65 @@ def build_human_shard(
             ports = [hp]
         else:
             ports = [i for i in (0, 1) if (not target_fighter or fnames[i] == target_fighter.lower())]
+        disc = np.asarray(ep["discrete_i8"], dtype=np.int8)
+        raw_btns = np.asarray(ep["buttons_u8"], dtype=np.uint8)
         for port in ports:
             tr = encode_episode_for_port(
                 ep, port, spec,
                 mask_sd_frames=mask_sd_frames,
                 sd_mask_max_percent=sd_mask_max_percent,
             )
+            L = int(tr["cont"].shape[0])
+            on_gnd_t = tr["cont"][:, 12] > 0.5
+            on_gnd_tp1 = disc[1:L + 1, port, 3] == 1
+            off_t = tr["cont"][:, SELF_OFFSTAGE_IDX] > 0.5
+            # Check offstage at t+1 via stage bounds matching cont[t]
+            raw_stage_id = int(meta["raw_stage_id"])
+            from .constants import get_stage_bounds
+            edge_x = float(get_stage_bounds(raw_stage_id)["edge_x"])
+            x_tp1 = np.asarray(ep["state_f32"], dtype=np.float32)[1:L + 1, port, 0]
+            off_tp1 = (~on_gnd_tp1) & (np.abs(x_tp1) > edge_x)
+            btns_tp1 = raw_btns[1:L + 1, port]
+
+            # Neon §5: fold grounded Tilt Stick flicks into ATTACK + cardinal tilt cluster on main_stick.
+            if canonicalize_grounded_cstick:
+                cs_tp1 = tr["tgt_cstick"]
+                fold_mask = (
+                    (cs_tp1 > 0)
+                    & on_gnd_t
+                    & on_gnd_tp1
+                    & ((btns_tp1 & (BTN_GUARD | BTN_GRAB | BTN_SPECIAL)) == 0)
+                )
+                idxs = np.nonzero(fold_mask)[0]
+                for idx in idxs:
+                    c_cls = int(cs_tp1[idx])
+                    if c_cls in tilt_clusters:
+                        tr["tgt_btn"][idx] = spec.encode_button_mask(int(btns_tp1[idx]) | BTN_ATTACK)
+                        tr["tgt_main"][idx] = tilt_clusters[c_cls]
+                        n_folded_tilts += 1
+
+            # Neon §2: mask offstage/airborne human GRD button loss while preserving grounded shield.
+            btn_w = np.ones((L,), dtype=np.float32)
+            grd_tp1 = (btns_tp1 & BTN_GUARD) != 0
+            # Catch folded or non-folded button combos whose decoded mask holds GRD
+            off_grd = grd_tp1 & (off_t | off_tp1)
+            air_grd = grd_tp1 & (~off_grd) & ((~on_gnd_t) | (~on_gnd_tp1))
+            btn_w[off_grd] = float(offstage_grd_weight)
+            btn_w[air_grd] = float(airborne_grd_weight)
+            n_off_grd_masked += int(off_grd.sum())
+            n_air_grd_downw += int(air_grd.sum())
+
+            tr["btn_weight"] = btn_w
+            tr["sample_weight"] = np.full((L,), float(sample_weight), dtype=np.float32)
             for _ in range(max(1, int(repeat))):
-                trajs.append(tr)
+                trajs.append({k: v.copy() for k, v in tr.items()})
     if not trajs:
         return None
-    return _save_shard(out_path, trajs, split="human_ft", shard_idx=0, spec=spec)
+    meta_out = _save_shard(out_path, trajs, split="human_ft", shard_idx=0, spec=spec)
+    meta_out["folded_grounded_tilts"] = n_folded_tilts
+    meta_out["offstage_grd_masked"] = n_off_grd_masked
+    meta_out["airborne_grd_downweighted"] = n_air_grd_downw
+    return meta_out
 
 
 def finetune(args) -> Dict[str, float]:
@@ -91,6 +168,14 @@ def finetune(args) -> Dict[str, float]:
     spec_data = json.loads(Path(args.clusters).read_text(encoding="utf-8"))
     spec = EncodingSpec(spec_data)
     human_shard = Path(args.human_shard_out)
+    all_cpu_shards = list_shards(Path(args.cpu_train_dir))
+    if int(args.mix_cpu_shards) < 0:
+        cpu_shards = all_cpu_shards
+    elif int(args.mix_cpu_shards) > 0:
+        cpu_shards = all_cpu_shards[: int(args.mix_cpu_shards)]
+    else:
+        cpu_shards = []
+
     meta = build_human_shard(
         Path(args.human_dir),
         human_shard,
@@ -99,14 +184,31 @@ def finetune(args) -> Dict[str, float]:
         repeat=int(args.human_repeat),
         mask_sd_frames=int(args.mask_sd_frames),
         sd_mask_max_percent=float(args.sd_mask_max_percent),
+        offstage_grd_weight=float(args.human_offstage_grd_weight),
+        airborne_grd_weight=float(args.human_airborne_grd_weight),
+        canonicalize_grounded_cstick=not bool(args.no_canonicalize_grounded_cstick),
+        sample_weight=1.0,
     )
     if meta is None:
         raise FileNotFoundError(f"no matching human replays found in {args.human_dir}")
 
-    train_shards = [human_shard]
-    if args.mix_cpu_shards > 0:
-        cpu_shards = list_shards(Path(args.cpu_train_dir))[: int(args.mix_cpu_shards)]
-        train_shards.extend(cpu_shards)
+    # Exact human weight fraction across the combined epoch (Neon §2: 10-20% human / 80-90% full BC v2).
+    train_shards = [human_shard] + cpu_shards
+    store = UltimateSequenceStore(train_shards)
+    if cpu_shards and float(args.human_frac) > 0.0:
+        h_frames = int(meta["num_frames"])
+        cpu_w_sum = float(store.data["sample_weight"][h_frames:].sum().item())
+        f = min(0.9, max(0.01, float(args.human_frac)))
+        h_sw = (f / (1.0 - f)) * (cpu_w_sum / max(1, h_frames))
+        store.data["sample_weight"][:h_frames] = float(h_sw)
+        actual_frac = float(store.data["sample_weight"][:h_frames].sum().item()) / float(store.data["sample_weight"].sum().item())
+        print(f"[human_ft] scaled human sample_weight={h_sw:.4f} (effective human share={actual_frac:.1%}, "
+              f"folded_tilts={meta['folded_grounded_tilts']}, off_grd_masked={meta['offstage_grd_masked']}, "
+              f"air_grd_downw={meta['airborne_grd_downweighted']})", flush=True)
+    else:
+        print(f"[human_ft] folded_tilts={meta['folded_grounded_tilts']}, off_grd_masked={meta['offstage_grd_masked']}, "
+              f"air_grd_downw={meta['airborne_grd_downweighted']}", flush=True)
+
     val_shards = list_shards(Path(args.val_dir))
 
     model, _, _ = load_bc_checkpoint(args.init_ckpt, device=device)
@@ -122,7 +224,6 @@ def finetune(args) -> Dict[str, float]:
         ac_wrap = UltimateActorCritic(model, use_return_norm=False)
 
     opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
-    store = UltimateSequenceStore(train_shards)
     b_eff = min(int(args.batch_size), max(1, store.num_trajectories))
     steps_per_epoch = max(1, math.ceil(sum(math.ceil((e - s) / args.seq_len) for s, e in store.trajectories) / b_eff))
     total_steps = steps_per_epoch * int(args.epochs)
@@ -158,7 +259,13 @@ def finetune(args) -> Dict[str, float]:
             opt.zero_grad(set_to_none=True)
             btn_l, main_l, cs_l, hx_next = model(batch, hx, target_buttons=batch["tgt_btn"])
             w = compute_frame_weights(batch, offstage_weight=4.0, onset_weight=2.0, max_weight=6.0)
-            loss, denom = compute_bc_loss(btn_l, main_l, cs_l, batch, w)
+            if "sample_weight" in batch:
+                w = w * batch["sample_weight"]
+            loss, denom = compute_bc_loss(
+                btn_l, main_l, cs_l, batch, w,
+                cstick_loss_weight=float(args.cstick_loss_weight),
+                btn_weight_mult=batch.get("btn_weight"),
+            )
 
             if ref_actor is not None and ac_wrap is not None and denom > 0.0:
                 h_act, _ = model.encode_and_trunk(
@@ -197,21 +304,28 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--human-shard-out", default="data/human_shards/shard_0000.pt")
     ap.add_argument("--cpu-train-dir", default="data/train_shards")
     ap.add_argument("--val-dir", default="data/val_shards")
-    ap.add_argument("--mix-cpu-shards", type=int, default=1)
-    ap.add_argument("--human-repeat", type=int, default=4)
+    ap.add_argument("--mix-cpu-shards", type=int, default=-1,
+                    help="-1 uses all CPU train shards; 0 uses human only; >0 takes first N shards")
+    ap.add_argument("--human-repeat", type=int, default=6)
+    ap.add_argument("--human-frac", type=float, default=0.15,
+                    help="target effective share of human frames in epoch weight (e.g. 0.15 = 15%% human / 85%% CPU)")
+    ap.add_argument("--human-offstage-grd-weight", type=float, default=0.0)
+    ap.add_argument("--human-airborne-grd-weight", type=float, default=0.2)
+    ap.add_argument("--no-canonicalize-grounded-cstick", action="store_true")
+    ap.add_argument("--cstick-loss-weight", type=float, default=0.0)
     ap.add_argument("--clusters", default=str(DEFAULT_CLUSTERS_PATH))
-    ap.add_argument("--init-ckpt", default="checkpoints/rl_league_best.pt")
-    ap.add_argument("--out", default="checkpoints/rl_human_ft.pt")
+    ap.add_argument("--init-ckpt", default="checkpoints/bc_v2_best.pt")
+    ap.add_argument("--out", default="checkpoints/bc_v2_human_ft.pt")
     ap.add_argument("--target", default="ganon")
-    ap.add_argument("--epochs", type=int, default=3)
-    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--seq-len", type=int, default=128)
     ap.add_argument("--burn-in-frames", type=int, default=16)
     ap.add_argument("--mirror-prob", type=float, default=0.5)
     ap.add_argument("--span-dropout", type=float, default=0.4)
     ap.add_argument("--input-noise-std", type=float, default=0.015)
-    ap.add_argument("--kl-coef", type=float, default=0.05)
-    ap.add_argument("--lr", type=float, default=5e-5)
+    ap.add_argument("--kl-coef", type=float, default=0.08)
+    ap.add_argument("--lr", type=float, default=1.5e-5)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--mask-sd-frames", type=int, default=120)
     ap.add_argument("--sd-mask-max-percent", type=float, default=45.0)

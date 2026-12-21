@@ -52,7 +52,9 @@ from .rl_model import (  # noqa: E402
 @dataclass
 class RewardConfig:
     damage_dealt: float = 0.008
-    damage_dealt_cap: float = 0.0  # >0 caps per-frame damage reward (e.g. 12.0) to curb smash-attack spam
+    damage_dealt_cap: float = 0.0  # legacy hard ceiling (>0 caps per-frame damage reward)
+    damage_dealt_knee: float = 0.0  # >0 enables piecewise-knee: min(d,k) + slope*max(0,d-k)
+    damage_dealt_slope_above: float = 0.25
     damage_taken: float = -0.006
     stock_taken: float = 1.0
     stock_lost: float = -1.0
@@ -148,7 +150,13 @@ class RewardTracker:
         d_self = float(sp.percent) - self._prev_self_pct
         any_dmg = False
         if d_opp > 0.1 and int(op.stocks) == self._prev_opp_stk:
-            d_eff = min(d_opp, self.cfg.damage_dealt_cap) if self.cfg.damage_dealt_cap > 0.0 else d_opp
+            if self.cfg.damage_dealt_knee > 0.0:
+                k = float(self.cfg.damage_dealt_knee)
+                d_eff = min(d_opp, k) + float(self.cfg.damage_dealt_slope_above) * max(0.0, d_opp - k)
+            elif self.cfg.damage_dealt_cap > 0.0:
+                d_eff = min(d_opp, self.cfg.damage_dealt_cap)
+            else:
+                d_eff = d_opp
             r += d_eff * self.cfg.damage_dealt
             self.dmg_dealt += d_opp
             any_dmg = True

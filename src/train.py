@@ -67,9 +67,14 @@ def compute_bc_loss(
     cstick_logits: torch.Tensor,
     batch: Dict[str, torch.Tensor],
     weights: torch.Tensor,
+    *,
+    cstick_loss_weight: float = 1.0,
+    btn_weight_mult: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, float]:
     l_btn = F.cross_entropy(btn_logits.reshape(-1, btn_logits.shape[-1]),
                             batch["tgt_btn"].reshape(-1), reduction="none")
+    if btn_weight_mult is not None:
+        l_btn = l_btn * btn_weight_mult.reshape(-1)
     l_main = F.cross_entropy(main_logits.reshape(-1, main_logits.shape[-1]),
                              batch["tgt_main"].reshape(-1), reduction="none")
     l_cs = F.cross_entropy(cstick_logits.reshape(-1, cstick_logits.shape[-1]),
@@ -78,7 +83,10 @@ def compute_bc_loss(
     denom = float(wf.sum().item())
     if denom <= 0.0:
         return (l_btn.sum() * 0.0), 0.0
-    total = ((l_btn + l_main + l_cs) * wf).sum() / wf.sum()
+    total_per = l_btn + l_main
+    if float(cstick_loss_weight) != 0.0:
+        total_per = total_per + float(cstick_loss_weight) * l_cs
+    total = (total_per * wf).sum() / wf.sum()
     return total, denom
 
 
@@ -320,7 +328,13 @@ def train(args) -> Dict[str, float]:
                     onset_weight=1.0 if args.overfit_shard else float(args.button_onset_weight),
                     max_weight=float(args.max_frame_weight),
                 )
-                loss, denom = compute_bc_loss(btn_l, main_l, cs_l, batch, w)
+                if not args.overfit_shard and "sample_weight" in batch:
+                    w = w * batch["sample_weight"]
+                loss, denom = compute_bc_loss(
+                    btn_l, main_l, cs_l, batch, w,
+                    cstick_loss_weight=float(args.cstick_loss_weight),
+                    btn_weight_mult=batch.get("btn_weight") if not args.overfit_shard else None,
+                )
                 if denom > 0.0:
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
@@ -404,6 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--offstage-loss-weight", type=float, default=4.0)
     ap.add_argument("--button-onset-weight", type=float, default=2.0)
     ap.add_argument("--max-frame-weight", type=float, default=6.0)
+    ap.add_argument("--cstick-loss-weight", type=float, default=1.0,
+                    help="loss multiplier on c_stick_head (0.0 during CPU BC where C-stick is always neutral)")
     ap.add_argument("--max-shards-in-ram", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--min-lr", type=float, default=None)

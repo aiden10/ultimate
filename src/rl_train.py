@@ -181,8 +181,13 @@ def _kl_coef_at(
     decay_updates: int,
     reanchored: bool,
     refresh_kl_coef: float,
+    refresh_idx: int = 0,
+    refresh_kl_schedule: Optional[List[float]] = None,
 ) -> float:
     if reanchored:
+        if refresh_kl_schedule:
+            pos = min(max(0, int(refresh_idx)), len(refresh_kl_schedule) - 1)
+            return float(refresh_kl_schedule[pos])
         return float(refresh_kl_coef)
     if decay_updates <= 0:
         return float(end)
@@ -431,6 +436,8 @@ def train_rl(args) -> None:
     reward_cfg = RewardConfig(
         damage_dealt=float(args.rew_dmg_dealt),
         damage_dealt_cap=float(args.rew_dmg_cap),
+        damage_dealt_knee=float(args.rew_dmg_knee),
+        damage_dealt_slope_above=float(args.rew_dmg_slope_above),
         damage_taken=float(args.rew_dmg_taken),
         stock_taken=float(args.rew_stock_taken),
         stock_lost=float(args.rew_stock_lost),
@@ -451,6 +458,14 @@ def train_rl(args) -> None:
     best_path = ckpt_dir / "rl_league_best.pt"
     active_anchor = anchor_path
     reanchored = bool(args.anchor_ckpt and Path(args.anchor_ckpt).resolve() != Path(args.init_ckpt).resolve())
+    refresh_kl_sched = [float(x.strip()) for x in str(getattr(args, "refresh_kl_schedule", "") or "").split(",") if x.strip()]
+    refresh_idx = 0
+    lv7_hist_wins: Deque[float] = collections.deque(maxlen=20)
+    lv7_hist_sds: Deque[float] = collections.deque(maxlen=20)
+    stage2_levels = str(getattr(args, "cpu_levels_stage2", "") or "").strip()
+    ramped_stage2 = False
+    base_actor_lr = float(args.actor_lr)
+    end_actor_lr = float(args.actor_lr_end) if getattr(args, "actor_lr_end", None) is not None else base_actor_lr
 
     pool = PFSPPool(ckpt_dir / "rl_pool", Path(args.pool_json),
                     max_checkpoints=int(args.max_pool_size), latest_prob=float(args.latest_self_prob))
@@ -478,6 +493,16 @@ def train_rl(args) -> None:
     for upd in range(1, int(args.updates) + 1):
         t0 = time.monotonic()
         value_only = upd <= int(args.critic_warmup_updates)
+        # Optional actor LR linear decay over final 30% of updates.
+        if int(args.updates) > 1 and end_actor_lr != base_actor_lr:
+            decay_start = int(0.70 * int(args.updates))
+            if upd > decay_start:
+                frac = min(1.0, float(upd - decay_start) / float(max(1, int(args.updates) - decay_start)))
+                cur_lr = base_actor_lr + (end_actor_lr - base_actor_lr) * frac
+            else:
+                cur_lr = base_actor_lr
+            for pg in actor_opt.param_groups:
+                pg["lr"] = cur_lr
         kl_coef = _kl_coef_at(
             upd - 1,
             start=float(args.kl_coef_start),
@@ -485,6 +510,8 @@ def train_rl(args) -> None:
             decay_updates=int(args.kl_decay_updates),
             reanchored=reanchored,
             refresh_kl_coef=float(args.refresh_kl_coef),
+            refresh_idx=refresh_idx,
+            refresh_kl_schedule=refresh_kl_sched or None,
         )
         match_specs = _build_rollout_specs(args, upd, str(latest_path), pool, curr, opponents, stages, rng)
 
@@ -515,6 +542,9 @@ def train_rl(args) -> None:
                         opp_key = "selfplay"
                     else:
                         curr.record_cpu(st.get("won"), int(st.get("sds", 0)))
+                        if int(ms.cpu_level) == 7 and st.get("won") is not None:
+                            lv7_hist_wins.append(1.0 if st["won"] else 0.0)
+                            lv7_hist_sds.append(float(st.get("sds", 0)))
                         opp_key = f"cpu_lv{ms.cpu_level}_{ms.opponent}"
                     os_entry = opp_stats.setdefault(opp_key, {"games": 0.0, "wins": 0.0, "sds": 0.0})
                     if st.get("won") is not None:
@@ -564,6 +594,14 @@ def train_rl(args) -> None:
         mixed_levels_active = bool(str(getattr(args, "cpu_levels", "") or "").strip())
         if mixed_levels_active:
             promoted, newly_sat = False, False
+            if (stage2_levels and not ramped_stage2 and upd >= int(args.cpu_ramp_after)
+                    and len(lv7_hist_wins) >= 12):
+                lv7_wr = sum(lv7_hist_wins) / len(lv7_hist_wins)
+                lv7_sd = sum(lv7_hist_sds) / max(1, len(lv7_hist_sds))
+                if lv7_wr >= 0.55 and lv7_sd <= 0.40:
+                    args.cpu_levels = stage2_levels
+                    ramped_stage2 = True
+                    print(f"[rl] MIXED LEAGUE RAMP -> cpu_levels={stage2_levels} (lv7_wr={lv7_wr:.1%}, lv7_sd={lv7_sd:.2f})", flush=True)
         else:
             promoted, newly_sat = curr.step_update()
             if promoted:
@@ -633,10 +671,13 @@ def train_rl(args) -> None:
             save_rl_checkpoint(anc, ac, spec_data, update=upd,
                                total_frames=total_frames, total_matches=total_matches, metrics=row)
             active_anchor = anc
+            if reanchored:
+                refresh_idx += 1
             reanchored = True
             ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
             ref_actor.eval()
-            print(f"[rl] RE-ANCHORED KL reference -> {active_anchor} (kl_coef={args.refresh_kl_coef})", flush=True)
+            next_kl = refresh_kl_sched[min(refresh_idx, len(refresh_kl_sched) - 1)] if refresh_kl_sched else float(args.refresh_kl_coef)
+            print(f"[rl] RE-ANCHORED KL reference -> {active_anchor} (next_kl_coef={next_kl})", flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -657,7 +698,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--worker-base-id", type=int, default=100)
     ap.add_argument("--matches-per-update", type=int, default=4)
     ap.add_argument("--start-cpu-level", type=int, default=5)
-    ap.add_argument("--cpu-levels", default="", help="optional comma-separated mixed CPU levels (e.g. '7,9')")
+    ap.add_argument("--cpu-levels", default="", help="optional comma-separated mixed CPU levels (e.g. '7,7,7,9')")
+    ap.add_argument("--cpu-levels-stage2", default="", help="optional stage-2 mixed levels (e.g. '7,9') after lv7>=55%% & sd<=0.4")
+    ap.add_argument("--cpu-ramp-after", type=int, default=25)
     ap.add_argument("--run-tag", default="", help="optional tag prefix for PFSP snapshot filenames")
     ap.add_argument("--enable-selfplay", action="store_true")
     ap.add_argument("--selfplay-frac", type=float, default=0.25)
@@ -675,6 +718,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.003)
     ap.add_argument("--actor-lr", type=float, default=2.5e-5)
+    ap.add_argument("--actor-lr-end", type=float, default=None, help="optional LR decay target over final 30%% of updates")
     ap.add_argument("--critic-lr", type=float, default=1e-4)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--target-kl", type=float, default=0.05)
@@ -684,10 +728,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kl-decay-updates", type=int, default=40)
     ap.add_argument("--refresh-anchor-every", type=int, default=50)
     ap.add_argument("--refresh-kl-coef", type=float, default=0.02)
+    ap.add_argument("--refresh-kl-schedule", default="", help="optional comma-separated KL coefs per anchor refresh (e.g. '0.03,0.015,0.01')")
     ap.add_argument("--use-return-norm", action="store_true")
     ap.add_argument("--rew-dmg-dealt", type=float, default=0.008)
     ap.add_argument("--rew-dmg-cap", type=float, default=0.0,
-                    help="cap per-hit damage_dealt reward (>0 curbs F-Smash reward hacking, e.g. 12.0)")
+                    help="legacy flat cap on per-hit damage_dealt reward")
+    ap.add_argument("--rew-dmg-knee", type=float, default=0.0,
+                    help="piecewise-knee damage_dealt: min(d,k)+slope*max(0,d-k) (e.g. 12.0)")
+    ap.add_argument("--rew-dmg-slope-above", type=float, default=0.25)
     ap.add_argument("--rew-dmg-taken", type=float, default=-0.006)
     ap.add_argument("--rew-stock-taken", type=float, default=1.0)
     ap.add_argument("--rew-stock-lost", type=float, default=-1.0)
