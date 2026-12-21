@@ -285,13 +285,19 @@ def run_eval(args) -> Dict[str, float]:
         p2_type = "cpu"
         p1_name = args.fighter if agent_port == 0 else args.opponent
         p2_name = args.opponent if agent_port == 0 else args.fighter
+    extra_match: Dict[str, str] = {}
+    if getattr(args, "tag1", None) is not None:
+        extra_match["tag1"] = str(int(args.tag1))
+    if getattr(args, "tag2", None) is not None:
+        extra_match["tag2"] = str(int(args.tag2))
     match_lines = [
         build_debug_match(
             p1_name, p2_name,
             p1_type=p1_type, p2_type=p2_type,
             cpu=int(args.cpu_level), cpu1=int(args.cpu_level), cpu2=int(args.cpu_level),
             stage=args.stage, stock=int(args.stock), time_minutes=int(args.time_minutes),
-            items="off", hazards="off", extra={"seed": str(int(args.seed_base) + i)},
+            items="off", hazards="off",
+            extra={**extra_match, "seed": str(int(args.seed_base) + i)},
         )
         for i in range(n)
     ]
@@ -396,6 +402,8 @@ def main(argv=None) -> int:
     ap.add_argument("--windowed", action="store_true")
     ap.add_argument("--human", action="store_true")
     ap.add_argument("--agent-port", type=int, default=0, choices=(0, 1), help="port controlled by AI (0=P1, 1=P2)")
+    ap.add_argument("--tag1", type=int, default=None, help="Smash name tag slot (1-based, 0=none) for Player 1")
+    ap.add_argument("--tag2", type=int, default=None, help="Smash name tag slot (1-based, 0=none) for Player 2")
     ap.add_argument("--record-dir", default=None, help="save recorded matches as schema v1 .npz replays here")
     ap.add_argument("--worker-id", type=int, default=50)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
