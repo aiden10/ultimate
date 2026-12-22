@@ -43,6 +43,7 @@ from .encoding import (  # noqa: E402
     BTN_GRAB,
     BTN_GUARD,
     BTN_SPECIAL,
+    CONT_DIM_PLAT,
     DEFAULT_CLUSTERS_PATH,
     SELF_OFFSTAGE_IDX,
     EncodingSpec,
@@ -78,6 +79,7 @@ def build_human_shard(
     airborne_grd_weight: float = 0.2,
     canonicalize_grounded_cstick: bool = True,
     sample_weight: float = 1.0,
+    include_platforms: bool = False,
 ) -> Optional[Dict]:
     """Encode human-port trajectories from ``human_dir/*.npz`` into one shard."""
     paths = sorted(Path(human_dir).glob("*.npz"))
@@ -106,6 +108,7 @@ def build_human_shard(
                 ep, port, spec,
                 mask_sd_frames=mask_sd_frames,
                 sd_mask_max_percent=sd_mask_max_percent,
+                include_platforms=include_platforms,
             )
             L = int(tr["cont"].shape[0])
             on_gnd_t = tr["cont"][:, 12] > 0.5
@@ -132,8 +135,14 @@ def build_human_shard(
                 for idx in idxs:
                     c_cls = int(cs_tp1[idx])
                     if c_cls in tilt_clusters:
-                        tr["tgt_btn"][idx] = spec.encode_button_mask(int(btns_tp1[idx]) | BTN_ATTACK)
-                        tr["tgt_main"][idx] = tilt_clusters[c_cls]
+                        new_btn = spec.encode_button_mask(int(btns_tp1[idx]) | BTN_ATTACK)
+                        new_main = tilt_clusters[c_cls]
+                        tr["tgt_btn"][idx] = new_btn
+                        tr["tgt_main"][idx] = new_main
+                        # Keep prev_action causally consistent for frame idx + 1.
+                        if idx + 1 < L:
+                            tr["prev_btn"][idx + 1] = new_btn
+                            tr["prev_main"][idx + 1] = new_main
                         n_folded_tilts += 1
 
             # Neon §2: mask offstage/airborne human GRD button loss while preserving grounded shield.
@@ -176,6 +185,12 @@ def finetune(args) -> Dict[str, float]:
     else:
         cpu_shards = []
 
+    model, _, _ = load_bc_checkpoint(args.init_ckpt, device=device)
+    include_platforms = int(model.encoder.cont_dim) >= CONT_DIM_PLAT
+    model.encoder.span_dropout = float(args.span_dropout)
+    model.encoder.input_noise_std = float(args.input_noise_std)
+    model.train()
+
     meta = build_human_shard(
         Path(args.human_dir),
         human_shard,
@@ -188,6 +203,7 @@ def finetune(args) -> Dict[str, float]:
         airborne_grd_weight=float(args.human_airborne_grd_weight),
         canonicalize_grounded_cstick=not bool(args.no_canonicalize_grounded_cstick),
         sample_weight=1.0,
+        include_platforms=include_platforms,
     )
     if meta is None:
         raise FileNotFoundError(f"no matching human replays found in {args.human_dir}")
@@ -203,18 +219,13 @@ def finetune(args) -> Dict[str, float]:
         store.data["sample_weight"][:h_frames] = float(h_sw)
         actual_frac = float(store.data["sample_weight"][:h_frames].sum().item()) / float(store.data["sample_weight"].sum().item())
         print(f"[human_ft] scaled human sample_weight={h_sw:.4f} (effective human share={actual_frac:.1%}, "
-              f"folded_tilts={meta['folded_grounded_tilts']}, off_grd_masked={meta['offstage_grd_masked']}, "
-              f"air_grd_downw={meta['airborne_grd_downweighted']})", flush=True)
+              f"platforms={include_platforms}, folded_tilts={meta['folded_grounded_tilts']}, "
+              f"off_grd_masked={meta['offstage_grd_masked']}, air_grd_downw={meta['airborne_grd_downweighted']})", flush=True)
     else:
-        print(f"[human_ft] folded_tilts={meta['folded_grounded_tilts']}, off_grd_masked={meta['offstage_grd_masked']}, "
-              f"air_grd_downw={meta['airborne_grd_downweighted']}", flush=True)
+        print(f"[human_ft] platforms={include_platforms}, folded_tilts={meta['folded_grounded_tilts']}, "
+              f"off_grd_masked={meta['offstage_grd_masked']}, air_grd_downw={meta['airborne_grd_downweighted']}", flush=True)
 
     val_shards = list_shards(Path(args.val_dir))
-
-    model, _, _ = load_bc_checkpoint(args.init_ckpt, device=device)
-    model.encoder.span_dropout = float(args.span_dropout)
-    model.encoder.input_noise_std = float(args.input_noise_std)
-    model.train()
 
     ref_actor = None
     ac_wrap = None
@@ -268,12 +279,21 @@ def finetune(args) -> Dict[str, float]:
             )
 
             if ref_actor is not None and ac_wrap is not None and denom > 0.0:
-                h_act, _ = model.encode_and_trunk(
-                    batch["cont"], batch["self_status"], batch["opp_status"],
-                    batch["self_motion"], batch["opp_motion"], batch["self_char"], batch["opp_char"],
-                    batch["stage_idx"], batch["prev_btn"], batch["prev_main"], batch["prev_cstick"],
-                    hx, disable_span_dropout=True,
-                )
+                was_training = model.training
+                old_noise = model.encoder.input_noise_std
+                model.eval()
+                model.encoder.input_noise_std = 0.0
+                try:
+                    h_act, _ = model.encode_and_trunk(
+                        batch["cont"], batch["self_status"], batch["opp_status"],
+                        batch["self_motion"], batch["opp_motion"], batch["self_char"], batch["opp_char"],
+                        batch["stage_idx"], batch["prev_btn"], batch["prev_main"], batch["prev_cstick"],
+                        hx, disable_span_dropout=True,
+                    )
+                finally:
+                    model.encoder.input_noise_std = old_noise
+                    if was_training:
+                        model.train()
                 with torch.no_grad():
                     h_ref, _ = forward_bc_reference_logits(ref_actor, batch, hx, return_hidden_states=True)
                 kl = ac_wrap.exact_kl_to_reference(h_act, h_ref, ref_actor)

@@ -66,6 +66,7 @@ class RewardConfig:
     sd_low_pct_threshold: float = 60.0
     offstage_ad_penalty: float = -0.25
     guard_block_bonus: float = 0.0  # small CPU-only GUARD_DAMAGE entry bonus (e.g. 0.02); disabled in self-play
+    max_guard_blocks_per_match: int = 12
     recovery_bonus: float = 0.0  # KEEP 0.0! Positive values cause ledge-farming reward hacking.
     anti_stall_penalty_per_frame: float = -0.0002
     anti_stall_after_frames: int = 300
@@ -122,6 +123,7 @@ class RewardTracker:
         self.sds = 0
         self.offstage_ad = 0
         self.onstage_ad = 0
+        self.guard_blocks = 0
         self.btn_press_frames = 0
         self.in_game_frames = 0
         self.total_reward = 0.0
@@ -172,9 +174,13 @@ class RewardTracker:
         else:
             self._last_dmg_taken_age += 1
 
-        if any_dmg:
+        entering_guard_dmg = (
+            int(sp.status_id) == GUARD_DAMAGE_STATUS_ID
+            and self._prev_self_status != GUARD_DAMAGE_STATUS_ID
+        )
+        if any_dmg or entering_guard_dmg:
             self._frames_since_dmg = 0
-        else:
+        elif not (bool(sp.invulnerable) or bool(op.invulnerable)):
             self._frames_since_dmg += 1
             if self._frames_since_dmg > self.cfg.anti_stall_after_frames:
                 r += self.cfg.anti_stall_penalty_per_frame
@@ -205,10 +211,11 @@ class RewardTracker:
                 self.offstage_ad += 1
             else:
                 self.onstage_ad += 1
-        # CPU-only GUARD_DAMAGE entry bonus (anti-farming: strictly disabled in self-play).
-        if is_cpu_opp and self.cfg.guard_block_bonus > 0.0:
-            if int(sp.status_id) == GUARD_DAMAGE_STATUS_ID and self._prev_self_status != GUARD_DAMAGE_STATUS_ID:
+        # CPU-only GUARD_DAMAGE entry bonus (anti-farming: disabled in self-play and capped per match).
+        if is_cpu_opp and self.cfg.guard_block_bonus > 0.0 and entering_guard_dmg:
+            if self.guard_blocks < int(self.cfg.max_guard_blocks_per_match):
                 r += self.cfg.guard_block_bonus
+                self.guard_blocks += 1
 
         self._prev_self_pct = float(sp.percent)
         self._prev_opp_pct = float(op.percent)
@@ -240,6 +247,7 @@ class RewardTracker:
             "sds": self.sds,
             "offstage_ad_per_min": round(self.offstage_ad / minutes, 3),
             "onstage_ad_per_min": round(self.onstage_ad / minutes, 3),
+            "guard_blocks": self.guard_blocks,
             "btn_press_rate": round(self.btn_press_frames / max(1, self.in_game_frames), 4),
             "reward": round(self.total_reward, 4),
         }
@@ -407,22 +415,31 @@ def collect_episode_worker(
     """Run one headless SSBU rollout match in a worker process and return GAE chunks + stats."""
     torch.set_num_threads(1)
 
-    ac, spec, _ = load_rl_checkpoint(actor_ckpt_path, device="cpu", use_return_norm=use_return_norm)
-    ac.eval()
-    ref_actor, _ref_spec, _ = load_bc_checkpoint(ref_ckpt_path, device="cpu")
+    use_ort_actor = bool(actor_onnx_path and Path(actor_onnx_path).is_file())
+    ref_actor, spec, _ = load_bc_checkpoint(ref_ckpt_path, device="cpu")
     ref_actor.eval()
 
+    ac: Optional[UltimateActorCritic] = None
     ort_actor = None
-    if actor_onnx_path and Path(actor_onnx_path).is_file():
+    if use_ort_actor:
         from .onnx_policy import OnnxStepPolicy
+        actor_num_layers = int(ref_actor.num_layers)
+        actor_hidden_dim = int(ref_actor.hidden_dim)
+        actor_cont_dim = int(ref_actor.encoder.cont_dim)
         ort_actor = OnnxStepPolicy(
-            actor_onnx_path, num_layers=ac.actor.num_layers, hidden_dim=ac.actor.hidden_dim,
+            actor_onnx_path, num_layers=actor_num_layers, hidden_dim=actor_hidden_dim,
             intra_threads=1, seed=int(match_spec.seed) * 31 + int(match_spec.worker_id),
         )
+    else:
+        ac, spec, _ = load_rl_checkpoint(actor_ckpt_path, device="cpu", use_return_norm=use_return_norm)
+        ac.eval()
+        actor_num_layers = int(ac.actor.num_layers)
+        actor_hidden_dim = int(ac.actor.hidden_dim)
+        actor_cont_dim = int(ac.actor.encoder.cont_dim)
 
     self_delay = int(match_spec.reaction_delay_frames if match_spec.self_delay_frames is None else match_spec.self_delay_frames)
     opp_delay = int(match_spec.reaction_delay_frames if match_spec.opp_delay_frames is None else match_spec.opp_delay_frames)
-    include_plats = int(ac.actor.encoder.cont_dim) >= 54
+    include_plats = actor_cont_dim >= 54
     is_cpu_opp = match_spec.opponent_type == "cpu"
 
     opp_agent: Optional[LiveUltimateAgent] = None
@@ -442,7 +459,7 @@ def collect_episode_worker(
         if opp_onnx_path and Path(opp_onnx_path).is_file():
             from .onnx_policy import OnnxStepPolicy
             opp_ort = OnnxStepPolicy(
-                opp_onnx_path, num_layers=ac.actor.num_layers, hidden_dim=ac.actor.hidden_dim,
+                opp_onnx_path, num_layers=actor_num_layers, hidden_dim=actor_hidden_dim,
                 intra_threads=1, seed=int(match_spec.seed) * 17 + 7,
             )
             opp_ort_hx = opp_ort.init_hidden()
@@ -489,7 +506,7 @@ def collect_episode_worker(
     tracker = RewardTracker(reward_cfg, match_spec.agent_port)
     delay_q: Deque[GameState] = collections.deque()
     learner_opp_q: Deque[GameState] = collections.deque()
-    hx = ac.init_hidden(1, "cpu")
+    hx = ac.init_hidden(1, "cpu") if ac is not None else None
     ort_hx = ort_actor.init_hidden() if ort_actor is not None else None
     prev_btn = spec.btn_pad_idx
     prev_main = spec.main_pad_idx
@@ -516,6 +533,7 @@ def collect_episode_worker(
     buf_hx: List[np.ndarray] = []
 
     pending_step = False
+    saw_results = False
     winner_port: Optional[int] = None
     last_ig_state: Optional[GameState] = None
     ig_count = 0
@@ -523,9 +541,10 @@ def collect_episode_worker(
 
     def _policy(st: GameState) -> Optional[Controller]:
         nonlocal hx, ort_hx, opp_ort_hx, opp_prev_b, opp_prev_m, opp_prev_c
-        nonlocal prev_btn, prev_main, prev_cs, pending_step, winner_port, last_ig_state, ig_count
+        nonlocal prev_btn, prev_main, prev_cs, pending_step, saw_results, winner_port, last_ig_state, ig_count
         ms = int(st.match_state)
         if ms == int(MatchState.RESULTS):
+            saw_results = True
             winner_port = int(st.winner_port) if int(st.winner_port) in (0, 1) else None
             if pending_step and buf_done:
                 buf_done[-1] = 1.0
@@ -574,6 +593,7 @@ def collect_episode_worker(
                     temperature=match_spec.temperature,
                 )
             else:
+                assert ac is not None and hx is not None
                 obs_t = _obs_dict_to_tensors(enc, prev_btn, prev_main, prev_cs)
                 hx_before = hx[:, 0, :].numpy().copy()
                 b_idx, m_idx, c_idx, logp, val, hx = ac.act_step_rl(
@@ -678,6 +698,34 @@ def collect_episode_worker(
         console.close(terminate=True)
 
     elapsed = max(1e-6, time.monotonic() - t0)
+    if saw_results and winner_port in (0, 1):
+        end_reason = "results_valid"
+    elif ig_count < 300:
+        end_reason = "short_abort"
+    elif saw_results:
+        end_reason = "results_neg1"
+    else:
+        end_reason = "no_results_timeout"
+
+    if winner_port is None and ig_count >= 300 and last_ig_state is not None:
+        sp_last = last_ig_state.players[match_spec.agent_port]
+        op_last = last_ig_state.players[1 - int(match_spec.agent_port)]
+        if int(sp_last.stocks) > int(op_last.stocks):
+            winner_port = int(match_spec.agent_port)
+        elif int(sp_last.stocks) < int(op_last.stocks):
+            winner_port = 1 - int(match_spec.agent_port)
+        elif float(sp_last.percent) < float(op_last.percent):
+            winner_port = int(match_spec.agent_port)
+        elif float(sp_last.percent) > float(op_last.percent):
+            winner_port = 1 - int(match_spec.agent_port)
+        print(
+            f"[rl_env] winner fallback ({end_reason}) seed={match_spec.seed} w={match_spec.worker_id} "
+            f"opp={match_spec.opponent_type}:{match_spec.opponent} ig={ig_count} "
+            f"stocks={sp_last.stocks}/{op_last.stocks} pct={sp_last.percent:.1f}/{op_last.percent:.1f} "
+            f"inferred_winner={winner_port}",
+            flush=True,
+        )
+
     won = (winner_port == match_spec.agent_port) if winner_port is not None else None
     if pending_step and buf_done:
         buf_done[-1] = 1.0
@@ -685,6 +733,7 @@ def collect_episode_worker(
 
     stats = tracker.summary(won, last_ig_state)
     stats.update({
+        "end_reason": end_reason,
         "elapsed_s": round(elapsed, 2),
         "fps": round(ig_count / elapsed, 1),
         "opponent": match_spec.opponent,

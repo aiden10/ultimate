@@ -407,9 +407,11 @@ def _encode_pair_vectorized(
     discrete_i8: np.ndarray,
     port: int,
     bounds: Mapping[str, Any],
+    *,
+    include_platforms: bool = False,
 ) -> np.ndarray:
     t_len = int(state_f32.shape[0])
-    out = np.zeros((t_len, CONT_DIM), dtype=np.float32)
+    out = np.zeros((t_len, CONT_DIM_PLAT if include_platforms else CONT_DIM), dtype=np.float32)
     edge_x = float(bounds.get("edge_x", abs(float(bounds["right_edge"]))))
     floor_y = float(bounds.get("floor_y", bounds.get("stage_y", 0.0)))
     bottom_blast = float(bounds["bottom_blast"])
@@ -474,6 +476,36 @@ def _encode_pair_vectorized(
     out[:, 45] = (edge_x - np.abs(ox)) / 100.0
     out[:, 46] = (oy - floor_y) / 100.0
     out[:, 47] = (sy - bottom_blast) / 100.0
+    if include_platforms:
+        plats = bounds.get("platforms") or []
+        is_bf = 1.0 if len(plats) > 0 else 0.0
+        s_og = discrete_i8[:, port, 3] != 0
+        o_og = discrete_i8[:, 1 - port, 3] != 0
+        self_on_plat = (s_og & (sy > floor_y + 1.0)).astype(np.float32)
+        opp_on_plat = (o_og & (oy > floor_y + 1.0)).astype(np.float32)
+        plat_dx_edge = np.zeros((t_len,), dtype=np.float32)
+        best_dist_y = np.full((t_len,), 1e9, dtype=np.float32)
+        surface_y = np.full((t_len,), floor_y, dtype=np.float32)
+        for p in plats:
+            xl = float(p["x_left"])
+            xr = float(p["x_right"])
+            py = float(p["y"])
+            in_span = (xl <= sx) & (sx <= xr)
+            upd_surf = in_span & (py <= sy + 0.5) & (py > surface_y)
+            surface_y = np.where(upd_surf, py, surface_y)
+            dy_abs = np.abs(py - sy)
+            upd_edge = in_span & (dy_abs < best_dist_y)
+            best_dist_y = np.where(upd_edge, dy_abs, best_dist_y)
+            edge_dist = np.minimum(sx - xl, xr - sx) / 50.0
+            plat_dx_edge = np.where(upd_edge, edge_dist, plat_dx_edge)
+        height_above_surface = (sy - surface_y) / 100.0
+        opp_above_self_on_plat = ((opp_on_plat > 0.5) & (oy > sy + 5.0)).astype(np.float32)
+        out[:, 48] = self_on_plat
+        out[:, 49] = opp_on_plat
+        out[:, 50] = plat_dx_edge
+        out[:, 51] = height_above_surface
+        out[:, 52] = opp_above_self_on_plat
+        out[:, 53] = is_bf
     return out
 
 
@@ -514,6 +546,7 @@ def encode_episode_for_port(
     *,
     mask_sd_frames: int = 120,
     sd_mask_max_percent: float = 45.0,
+    include_platforms: bool = False,
 ) -> Dict[str, np.ndarray]:
     """Convert one raw ``.npz`` episode into zero-delay BC training arrays for ``port``.
 
@@ -544,7 +577,10 @@ def encode_episode_for_port(
     bounds = get_stage_bounds(raw_stage_id)
     opp = 1 - int(port)
 
-    cont_all = _encode_pair_vectorized(state_f32, status_id, status_frame, discrete_i8, int(port), bounds)
+    cont_all = _encode_pair_vectorized(
+        state_f32, status_id, status_frame, discrete_i8, int(port), bounds,
+        include_platforms=include_platforms,
+    )
 
     # Quantized controls for every frame 0..T-1
     btns_all = np.asarray([spec.encode_button_mask(int(b)) for b in buttons_u8[:, port]], dtype=np.int16)

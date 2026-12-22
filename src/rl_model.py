@@ -176,6 +176,7 @@ class UltimateActorCritic(nn.Module):
         *,
         temperature: float = 1.0,
         return_split_entropy: bool = False,
+        include_cstick_entropy: bool = False,
     ):
         """Evaluate joint logp, entropy, raw value, and trunk features ``h`` over ``[B, L]``.
 
@@ -209,11 +210,14 @@ class UltimateActorCritic(nn.Module):
             + cs_lp.gather(-1, actions_cstick.unsqueeze(-1)).squeeze(-1)
         )
 
-        # Entropy summed over the three autoregressive factors (conditioned on chosen button).
+        # Entropy summed over active autoregressive factors (exclude frozen C-stick by default).
         ent_btn = -(btn_lp.exp() * btn_lp).sum(dim=-1)
         ent_main = -(main_lp.exp() * main_lp).sum(dim=-1)
-        ent_cs = -(cs_lp.exp() * cs_lp).sum(dim=-1)
-        entropy = ent_btn + ent_main + ent_cs
+        if include_cstick_entropy:
+            ent_cs = -(cs_lp.exp() * cs_lp).sum(dim=-1)
+            entropy = ent_btn + ent_main + ent_cs
+        else:
+            entropy = ent_btn + ent_main
 
         # Raw normalized value output (callers compare against normalized targets when use_return_norm=True)
         raw_value = self.critic(h)
