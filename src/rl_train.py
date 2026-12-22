@@ -439,7 +439,7 @@ def _build_rollout_specs(
         specs: List[MatchSpec] = []
         for i in range(n):
             specs.append(MatchSpec(
-                worker_id=int(args.worker_base_id) + (i % int(args.workers)),
+                worker_id=int(args.worker_base_id) + i,
                 fighter=args.fighter,
                 opponent=args.fighter,
                 stage=rng.choice(stages),
@@ -474,7 +474,7 @@ def _build_rollout_specs(
         else:
             lv = curr.cpu_level
         specs.append(MatchSpec(
-            worker_id=int(args.worker_base_id) + (i % int(args.workers)),
+            worker_id=int(args.worker_base_id) + i,
             fighter=args.fighter,
             opponent=rng.choice(opponents) if not use_sp else args.fighter,
             stage=rng.choice(stages),
@@ -492,6 +492,22 @@ def _build_rollout_specs(
         ))
     rng.shuffle(specs)
     return specs
+
+
+def should_refresh_anchor(
+    rolling_opp_wr: float,
+    rolling_sd: float,
+    last_anchor_wr: Optional[float],
+    *,
+    max_sd: float = 0.45,
+    wr_tol: float = 0.05,
+) -> bool:
+    """Non-collapse anchor refresh gate (avoids strict high-watermark binomial noise)."""
+    if float(rolling_sd) > float(max_sd):
+        return False
+    if last_anchor_wr is not None and float(rolling_opp_wr) < float(last_anchor_wr) - float(wr_tol):
+        return False
+    return True
 
 
 def train_rl(args) -> None:
@@ -591,7 +607,7 @@ def train_rl(args) -> None:
     ent_coef_btn = float(getattr(args, "ent_btn_init", 0.004))
     ent_coef_main = float(getattr(args, "ent_main_init", 0.0015))
     guard_anchor_refresh = bool(getattr(args, "guard_anchor_refresh", False))
-    last_anchor_score = -1e9
+    last_anchor_wr: Optional[float] = None
     total_frames = 0
     total_matches = 0
     best_score = -1e9
@@ -780,17 +796,18 @@ def train_rl(args) -> None:
             device=device,
         )
         if adaptive_entropy and not value_only:
-            ent_gain = float(getattr(args, "ent_gain", 1.2))
+            ent_gain = float(getattr(args, "ent_gain", 0.7))
             ent_btn_min = float(getattr(args, "ent_btn_min", 0.0015))
             ent_main_min = float(getattr(args, "ent_main_min", 0.0010))
-            ent_max = float(getattr(args, "ent_max", 0.02))
+            ent_btn_max = float(getattr(args, "ent_btn_max", 0.012))
+            ent_main_max = float(getattr(args, "ent_main_max", 0.006))
             ent_coef_btn = float(np.clip(
                 ent_coef_btn * np.exp(ent_gain * (float(args.target_ent_btn) - ppo_m["ent_btn"])),
-                ent_btn_min, ent_max,
+                ent_btn_min, ent_btn_max,
             ))
             ent_coef_main = float(np.clip(
                 ent_coef_main * np.exp(ent_gain * (float(args.target_ent_main) - ppo_m["ent_main"])),
-                ent_main_min, ent_max,
+                ent_main_min, ent_main_max,
             ))
 
         if upd == 1:
@@ -938,17 +955,17 @@ def train_rl(args) -> None:
                 export_onnx_atomic(ac, snap.with_suffix(".onnx"))
 
         if args.refresh_anchor_every > 0 and upd % int(args.refresh_anchor_every) == 0:
-            use_best = best_path.is_file() and best_score > last_anchor_score
-            cand_score = best_score if use_best else roll_score
-            if guard_anchor_refresh and (value_only or not eval_ready or cand_score <= last_anchor_score):
+            gate_ok = should_refresh_anchor(cpu_wr, cpu_sd, last_anchor_wr)
+            if guard_anchor_refresh and (value_only or not eval_ready or not gate_ok):
+                la_str = "None" if last_anchor_wr is None else f"{last_anchor_wr:.3f}"
                 print(
                     f"[rl] ANCHOR REFRESH SKIPPED at upd={upd:03d} "
-                    f"({eval_label} score={cand_score:.3f} <= last_anchor_score={last_anchor_score:.3f})",
+                    f"({eval_label} wr={cpu_wr:.3f} last_wr={la_str} sd={cpu_sd:.3f})",
                     flush=True,
                 )
             else:
                 anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
-                if use_best:
+                if best_path.is_file():
                     shutil.copy2(best_path, anc)
                     src_desc = f"best({best_path.name})"
                 else:
@@ -956,8 +973,8 @@ def train_rl(args) -> None:
                                        total_frames=total_frames, total_matches=total_matches, metrics=row)
                     src_desc = "latest"
                 active_anchor = anc
-                if not value_only:
-                    last_anchor_score = cand_score
+                if not value_only and eval_ready:
+                    last_anchor_wr = cpu_wr
                 refresh_idx += 1
                 reanchored = True
                 ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
@@ -965,7 +982,7 @@ def train_rl(args) -> None:
                 next_kl = refresh_kl_sched[min(refresh_idx, len(refresh_kl_sched) - 1)] if refresh_kl_sched else float(args.refresh_kl_coef)
                 print(
                     f"[rl] RE-ANCHORED KL reference -> {active_anchor} from {src_desc} "
-                    f"(refresh_idx={refresh_idx}, {eval_label} score={cand_score:.3f}, next_kl_coef={next_kl})",
+                    f"(refresh_idx={refresh_idx}, {eval_label} wr={cpu_wr:.3f} sd={cpu_sd:.3f}, next_kl_coef={next_kl})",
                     flush=True,
                 )
 
@@ -1021,10 +1038,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--target-ent-main", type=float, default=0.34)
     ap.add_argument("--ent-btn-init", type=float, default=0.004)
     ap.add_argument("--ent-main-init", type=float, default=0.0015)
-    ap.add_argument("--ent-gain", type=float, default=1.2)
+    ap.add_argument("--ent-gain", type=float, default=0.7)
     ap.add_argument("--ent-btn-min", type=float, default=0.0015)
     ap.add_argument("--ent-main-min", type=float, default=0.0010)
-    ap.add_argument("--ent-max", type=float, default=0.02)
+    ap.add_argument("--ent-btn-max", type=float, default=0.012)
+    ap.add_argument("--ent-main-max", type=float, default=0.006)
     ap.add_argument("--freeze-cstick-head", dest="freeze_cstick_head", action="store_true", default=True)
     ap.add_argument("--no-freeze-cstick-head", dest="freeze_cstick_head", action="store_false")
     ap.add_argument("--guard-anchor-refresh", action="store_true", help="only refresh KL anchor when rolling score improves")

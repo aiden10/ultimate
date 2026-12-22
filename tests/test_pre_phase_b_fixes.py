@@ -29,7 +29,14 @@ from src.finetune_human import build_human_shard
 from src.model import load_bc_checkpoint
 from src.rl_env import RewardConfig, RewardTracker
 from src.rl_model import load_rl_checkpoint
-from src.rl_train import PFSPPool, _kl_coef_at, ppo_update
+from src.rl_train import (
+    CurriculumScheduler,
+    PFSPPool,
+    _build_rollout_specs,
+    _kl_coef_at,
+    ppo_update,
+    should_refresh_anchor,
+)
 
 
 def _make_dummy_spec() -> EncodingSpec:
@@ -67,6 +74,44 @@ def _make_dummy_chunks(ac, T: int = 8, n: int = 2):
 
 
 class PrePhaseBFixesTest(unittest.TestCase):
+    def test_0_unique_worker_ids_normal_and_exploiter(self) -> None:
+        import random
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            pool = PFSPPool(Path(td) / "pool", Path(td) / "pool.json")
+            curr = CurriculumScheduler(start_level=9)
+            base_args = SimpleNamespace(
+                matches_per_update=8,
+                workers=4,
+                worker_base_id=440,
+                fighter="ganon",
+                stock=3,
+                time_minutes=5,
+                sp_time_minutes=4,
+                seed_base=5000,
+                delay=12,
+                self_delay=0,
+                opp_delay=12,
+                temperature=1.0,
+                enable_selfplay=True,
+                selfplay_frac=0.625,
+                cpu_levels="9",
+                exploiter_target="",
+            )
+            specs_norm = _build_rollout_specs(
+                base_args, 1, str(Path(td) / "latest.pt"), pool, curr, ["ganon"], ["end", "battle_field"], random.Random(1),
+            )
+            self.assertEqual(len(specs_norm), 8)
+            self.assertEqual(len({s.worker_id for s in specs_norm}), 8)
+
+            base_args.exploiter_target = str(Path(td) / "target.pt")
+            specs_exp = _build_rollout_specs(
+                base_args, 1, str(Path(td) / "latest.pt"), pool, curr, ["ganon"], ["end", "battle_field"], random.Random(2),
+            )
+            self.assertEqual(len(specs_exp), 8)
+            self.assertEqual(len({s.worker_id for s in specs_exp}), 8)
+
     def test_1_cstick_head_frozen_bit_exact_after_5_ppo_updates(self) -> None:
         ckpt = AI_ROOT / "checkpoints" / "phase_a_v3" / "rl_league_best.pt"
         ac, _spec, _ = load_rl_checkpoint(ckpt, device="cpu")
@@ -124,18 +169,26 @@ class PrePhaseBFixesTest(unittest.TestCase):
                 refresh_idx=refresh_idx, refresh_kl_schedule=sched,
             ))
         self.assertEqual(got, [0.012, 0.008, 0.005, 0.005])
+        # Non-collapse gate checks
+        self.assertTrue(should_refresh_anchor(0.25, 0.30, None))
+        self.assertTrue(should_refresh_anchor(0.21, 0.45, 0.25))   # within -0.05 tolerance and sd <= 0.45
+        self.assertFalse(should_refresh_anchor(0.19, 0.30, 0.25))  # collapsed WR
+        self.assertFalse(should_refresh_anchor(0.40, 0.46, 0.25))  # collapsed SD
 
     def test_3_adaptive_entropy_raises_ent_coef_main(self) -> None:
+        ent_gain = 0.7
+        # Main stick rises smoothly and clamps at 0.006 max
         ent_coef_main = 0.0010
-        target_ent_main = 0.34
-        ent_gain = 1.2
-        ent_main = 0.15  # well below target 0.34
-        updated = float(np.clip(
-            ent_coef_main * np.exp(ent_gain * (target_ent_main - ent_main)),
-            0.0010, 0.02,
+        updated_m = float(np.clip(
+            ent_coef_main * np.exp(ent_gain * (0.34 - 0.15)),
+            0.0010, 0.006,
         ))
-        self.assertGreater(updated, 0.0010)
-        self.assertAlmostEqual(updated, 0.0010 * float(np.exp(1.2 * 0.19)), places=7)
+        self.assertGreater(updated_m, 0.0010)
+        self.assertAlmostEqual(updated_m, 0.0010 * float(np.exp(0.7 * 0.19)), places=7)
+        self.assertEqual(float(np.clip(0.0058 * np.exp(0.7 * 0.30), 0.0010, 0.006)), 0.006)
+        # Button clamps cleanly to [0.0015, 0.012]
+        self.assertEqual(float(np.clip(0.0016 * np.exp(0.7 * -0.50), 0.0015, 0.012)), 0.0015)
+        self.assertEqual(float(np.clip(0.0110 * np.exp(0.7 * 0.30), 0.0015, 0.012)), 0.012)
 
     def test_4_reward_tracker_guard_cap_stall_reset_invuln_and_tiebreaker(self) -> None:
         cfg = RewardConfig(
