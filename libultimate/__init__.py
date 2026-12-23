@@ -17,10 +17,13 @@ from .gamestate import (
     pack_state_packet,
     unpack_state_packet,
 )
-from .console import (
-    Console, MatchRecord, build_debug_match, default_menu_sequence,
-    default_multi_menu_sequence, run_match,
-)
+import sys
+
+if sys.platform == "win32":
+    from .console import (
+        Console, MatchRecord, build_debug_match, default_menu_sequence,
+        default_multi_menu_sequence, run_match,
+    )
 from .replay import (
     ReplayValidationError, compare_replay_states, decode_control_arrays,
     episode_from_states, load_raw_episode, make_replay_policy,
