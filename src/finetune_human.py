@@ -282,11 +282,12 @@ def finetune(args) -> Dict[str, float]:
             )
 
             if ref_actor is not None and ac_wrap is not None and denom > 0.0:
-                was_training = model.training
                 old_noise = model.encoder.input_noise_std
-                model.eval()
+                old_gru_drop = model.trunk.gru.dropout
                 model.encoder.input_noise_std = 0.0
+                model.trunk.gru.dropout = 0.0
                 try:
+                    # Keep model.train() so cuDNN RNN backward works on CUDA while noise & dropout are 0.
                     h_act, _ = model.encode_and_trunk(
                         batch["cont"], batch["self_status"], batch["opp_status"],
                         batch["self_motion"], batch["opp_motion"], batch["self_char"], batch["opp_char"],
@@ -295,8 +296,7 @@ def finetune(args) -> Dict[str, float]:
                     )
                 finally:
                     model.encoder.input_noise_std = old_noise
-                    if was_training:
-                        model.train()
+                    model.trunk.gru.dropout = old_gru_drop
                 with torch.no_grad():
                     h_ref, _ = forward_bc_reference_logits(ref_actor, batch, hx, return_hidden_states=True)
                 kl = ac_wrap.exact_kl_to_reference(h_act, h_ref, ref_actor)
