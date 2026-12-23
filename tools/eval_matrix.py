@@ -44,7 +44,7 @@ def _eval_one(task: Dict[str, Any]) -> Dict[str, Any]:
         p1_type="human" if agent_port == 0 else "cpu",
         p2_type="human" if agent_port == 1 else "cpu",
         cpu=int(task["cpu_level"]),
-        stage=task["stage"], stock=int(task["stock"]), time_minutes=7,
+        stage=task["stage"], stock=int(task["stock"]), time_minutes=int(task.get("time_minutes", 5)),
         items="off", hazards="off",
         extra={"seed": str(int(task["seed"]))},
     )
@@ -94,11 +94,13 @@ def main(argv=None) -> int:
     ap.add_argument("--cpu-level", type=int, default=7)
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--stock", type=int, default=3)
+    ap.add_argument("--time-minutes", type=int, default=5, help="match timer (matches rl_train.py CPU default)")
     ap.add_argument("--delay", type=int, default=12)
     ap.add_argument("--self-delay", type=int, default=None)
     ap.add_argument("--opp-delay", type=int, default=None)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--worker-base-id", type=int, default=200)
     ap.add_argument("--seed-base", type=int, default=7000)
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args(argv)
@@ -117,28 +119,46 @@ def main(argv=None) -> int:
                     "stage": stg,
                     "cpu_level": int(args.cpu_level),
                     "stock": int(args.stock),
+                    "time_minutes": int(args.time_minutes),
                     "delay": int(args.delay),
                     "self_delay": args.self_delay,
                     "opp_delay": args.opp_delay,
                     "temperature": float(args.temperature),
                     "agent_port": idx % 2,
-                    "worker_id": 200 + (idx % int(args.workers)),
                     "seed": int(args.seed_base) + idx,
                 })
                 idx += 1
 
+    # Slot-safe worker pool: each active future holds a unique worker_id so named pipes & dirs never collide.
     t0 = time.monotonic()
     results: List[Dict[str, Any]] = []
+    free_slots: List[int] = [int(args.worker_base_id) + i for i in range(max(1, int(args.workers)))]
+    pending_q = list(tasks)
+    in_flight: Dict[concurrent.futures.Future, int] = {}
     with concurrent.futures.ProcessPoolExecutor(max_workers=int(args.workers)) as ex:
-        for res in ex.map(_eval_one, tasks):
-            results.append(res)
-            print(
-                f"[matrix] {res['opponent']:>7} @ {res['stage']:<12} lv={res['cpu_level']} "
-                f"won={int(res['won'])} dmg={res['dmg_dealt']:5.1f}/{res['dmg_taken']:5.1f} "
-                f"sd={int(res['sds'])} off_ad={res['offstage_ad_per_min']:.2f} on_ad={res['onstage_ad_per_min']:.2f} "
-                f"btn={res['btn_press_rate']:.3f}",
-                flush=True,
-            )
+        while pending_q or in_flight:
+            while pending_q and free_slots:
+                slot_id = free_slots.pop(0)
+                t = pending_q.pop(0)
+                t["worker_id"] = slot_id
+                in_flight[ex.submit(_eval_one, t)] = slot_id
+            if in_flight:
+                done, _ = concurrent.futures.wait(
+                    in_flight.keys(), return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done:
+                    slot_id = in_flight.pop(fut)
+                    free_slots.append(slot_id)
+                    res = fut.result()
+                    results.append(res)
+                    end_tag = "" if res.get("end_reason", "results_valid") == "results_valid" else f" end={res.get('end_reason')}"
+                    print(
+                        f"[matrix] {res['opponent']:>7} @ {res['stage']:<12} lv={res['cpu_level']} "
+                        f"won={int(res['won'])} dmg={res['dmg_dealt']:5.1f}/{res['dmg_taken']:5.1f} "
+                        f"sd={int(res['sds'])} off_ad={res['offstage_ad_per_min']:.2f} on_ad={res['onstage_ad_per_min']:.2f} "
+                        f"btn={res['btn_press_rate']:.3f}{end_tag}",
+                        flush=True,
+                    )
 
     def _agg(rs):
         d = float(np.mean([x["dmg_dealt"] for x in rs]))
@@ -172,7 +192,10 @@ def main(argv=None) -> int:
         if rs:
             by_stage[k] = _agg(rs)
 
-    print(f"\n[matrix] OVERALL ({overall['n']} matches in {time.monotonic()-t0:.1f}s vs Lv.{args.cpu_level}, delay={args.delay}f):")
+    self_d = args.delay if args.self_delay is None else args.self_delay
+    opp_d = args.delay if args.opp_delay is None else args.opp_delay
+    delay_lbl = f"delay={self_d}f" if self_d == opp_d else f"self={self_d}f/opp={opp_d}f"
+    print(f"\n[matrix] OVERALL ({overall['n']} matches in {time.monotonic()-t0:.1f}s vs Lv.{args.cpu_level}, {delay_lbl}, t={args.time_minutes}m):")
     print(f"  win={overall['win']:.1%} dmg={overall['dmg_dealt']:.1f}/{overall['dmg_taken']:.1f} ({overall['ratio']:.2f}x) "
           f"sd={overall['sds']:.2f} off_ad={overall['off_ad_m']:.2f} on_ad={overall['on_ad_m']:.2f} btn={overall['btn_rate']:.3f} "
           f"grd={overall['guard_pct']:.2f}% air={overall['atk_air_pct']:.2f}% sp_lw={overall['spec_lw_pct']:.2f}% "

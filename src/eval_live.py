@@ -238,14 +238,47 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
 
     minutes = max(1e-6, len(ig) / 3600.0)
     last = ig[-1]
+    saw_results = False
     winner = -1
     for s in reversed(states):
         if int(s.match_state) == int(MatchState.RESULTS):
+            saw_results = True
             winner = int(s.winner_port)
             break
+    if saw_results and winner in (0, 1):
+        end_reason = "results_valid"
+    elif len(ig) < 300:
+        end_reason = "short_abort"
+    elif saw_results:
+        end_reason = "results_neg1"
+    else:
+        end_reason = "no_results_timeout"
+
+    winner_inferred = False
+    if winner not in (0, 1) and len(ig) >= 300:
+        sp_last = last.players[agent_port]
+        op_last = last.players[opp_port]
+        if int(sp_last.stocks) > int(op_last.stocks):
+            winner = agent_port
+        elif int(sp_last.stocks) < int(op_last.stocks):
+            winner = opp_port
+        elif float(sp_last.percent) < float(op_last.percent):
+            winner = agent_port
+        elif float(sp_last.percent) > float(op_last.percent):
+            winner = opp_port
+        winner_inferred = winner in (0, 1)
+        print(
+            f"[eval_live] winner fallback ({end_reason}) ig={len(ig)} "
+            f"stocks={sp_last.stocks}/{op_last.stocks} pct={sp_last.percent:.1f}/{op_last.percent:.1f} "
+            f"inferred_winner={winner if winner in (0, 1) else None}",
+            flush=True,
+        )
+
     return {
         "frames": float(len(ig)),
         "won": 1.0 if winner == agent_port else 0.0,
+        "end_reason": end_reason,
+        "winner_inferred": winner_inferred,
         "self_stocks": float(last.players[agent_port].stocks),
         "opp_stocks": float(last.players[opp_port].stocks),
         "dmg_dealt": dmg_dealt,
