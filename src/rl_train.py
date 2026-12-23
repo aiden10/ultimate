@@ -510,6 +510,34 @@ def should_refresh_anchor(
     return True
 
 
+def compute_eval_score(summary: Dict[str, Any]) -> float:
+    """Composite score for fixed-seed 20-match Lv.9 eval checkpoints."""
+    win = float(summary.get("win", 0.0))
+    ratio = float(summary.get("ratio", 0.0))
+    sds = float(summary.get("sds", 0.0))
+    s3_pct = float(summary.get("s3_pct", 0.0))
+    return win * 5.0 + min(2.0, ratio) * 1.0 - sds * 1.5 - max(0.0, s3_pct - 4.0) * 0.25
+
+
+def should_refresh_anchor_from_eval(
+    summary: Dict[str, Any],
+    last_anchor_eval_score: Optional[float],
+    *,
+    max_sd: float = 0.45,
+    max_s3_pct: float = 4.0,
+    score_tol: float = 0.25,
+) -> bool:
+    """Anchor refresh gate driven by the fixed-seed 20-match Lv.9 eval."""
+    if float(summary.get("sds", 0.0)) > float(max_sd):
+        return False
+    if float(summary.get("s3_pct", 0.0)) > float(max_s3_pct):
+        return False
+    cur_score = float(summary.get("eval_score", compute_eval_score(summary)))
+    if last_anchor_eval_score is not None and cur_score < float(last_anchor_eval_score) - float(score_tol):
+        return False
+    return True
+
+
 def train_rl(args) -> None:
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
@@ -570,9 +598,23 @@ def train_rl(args) -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     latest_path = ckpt_dir / "rl_league_latest.pt"
     best_path = ckpt_dir / "rl_league_best.pt"
+    eval_best_path = ckpt_dir / "rl_eval_best.pt"
     use_onnx = bool(getattr(args, "use_onnx", False))
     onnx_dir = ckpt_dir / "onnx_cache"
     actor_onnx_path: Optional[Path] = (onnx_dir / "actor_latest.onnx") if use_onnx else None
+    eval_every = max(0, int(getattr(args, "eval_every", 0)))
+    eval_matches = max(2, int(getattr(args, "eval_matches", 20)))
+    eval_seeds_start = int(getattr(args, "eval_seeds_start", 8000))
+    eval_worker_base_id = int(getattr(args, "eval_worker_base_id", 0)) or (int(args.worker_base_id) + 100)
+    raw_eval_hist = str(getattr(args, "eval_history_jsonl", "") or "").strip()
+    if raw_eval_hist:
+        eval_history_path = Path(raw_eval_hist)
+    else:
+        stem = metrics_path.stem
+        base_stem = stem[:-8] if stem.endswith("_metrics") else stem
+        eval_history_path = metrics_path.with_name(f"{base_stem}_eval_history.jsonl")
+    best_eval_score = -1e9
+    last_anchor_eval_score: Optional[float] = None
     active_anchor = anchor_path
     reanchored = bool(args.anchor_ckpt and Path(args.anchor_ckpt).resolve() != Path(args.init_ckpt).resolve())
     refresh_kl_sched = [float(x.strip()) for x in str(getattr(args, "refresh_kl_schedule", "") or "").split(",") if x.strip()]
@@ -830,11 +872,13 @@ def train_rl(args) -> None:
         mixed_levels_active = bool(str(getattr(args, "cpu_levels", "") or "").strip())
         if mixed_levels_active:
             promoted, newly_sat = False, False
+            ramp_wr_req = float(getattr(args, "cpu_ramp_wr", 0.55))
+            ramp_sd_req = float(getattr(args, "cpu_ramp_sd", 0.40))
             if (stage2_levels and not ramped_stage2 and upd >= int(args.cpu_ramp_after)
                     and len(lv7_hist_wins) >= 12):
                 lv7_wr = sum(lv7_hist_wins) / len(lv7_hist_wins)
                 lv7_sd = sum(lv7_hist_sds) / max(1, len(lv7_hist_sds))
-                if lv7_wr >= 0.55 and lv7_sd <= 0.40:
+                if lv7_wr >= ramp_wr_req and lv7_sd <= ramp_sd_req:
                     args.cpu_levels = stage2_levels
                     if stage2_sp_frac >= 0.0:
                         args.selfplay_frac = stage2_sp_frac
@@ -955,37 +999,149 @@ def train_rl(args) -> None:
                 from .onnx_policy import export_onnx_atomic
                 export_onnx_atomic(ac, snap.with_suffix(".onnx"))
 
+        eval_summary: Optional[Dict[str, Any]] = None
+        if eval_every > 0 and upd % eval_every == 0:
+            from tools.eval_matrix import run_eval_matrix
+
+            eval_stages = stages if stages else ["end", "battle_field"]
+            repeats_per_stage = max(1, eval_matches // max(1, len(eval_stages)))
+            eval_out = run_eval_matrix(
+                str(latest_path),
+                onnx_path=str(actor_onnx_path) if actor_onnx_path is not None else None,
+                fighter=args.fighter,
+                opponents=[args.fighter],
+                stages=eval_stages,
+                cpu_level=9,
+                repeats=repeats_per_stage,
+                stock=int(args.stock),
+                time_minutes=int(args.time_minutes),
+                delay=int(args.delay),
+                self_delay=args.self_delay,
+                opp_delay=args.opp_delay,
+                temperature=float(args.temperature),
+                workers=int(args.workers),
+                worker_base_id=eval_worker_base_id,
+                seed_base=eval_seeds_start,
+                quiet=True,
+            )
+            ov = eval_out["overall"]
+            by_stg = eval_out["by_stage"]
+            eval_summary = {
+                "update": upd,
+                "win": round(float(ov["win"]), 4),
+                "dmg_dealt": round(float(ov["dmg_dealt"]), 2),
+                "dmg_taken": round(float(ov["dmg_taken"]), 2),
+                "ratio": round(float(ov["ratio"]), 4),
+                "sds": round(float(ov["sds"]), 4),
+                "off_ad_m": round(float(ov["off_ad_m"]), 4),
+                "on_ad_m": round(float(ov["on_ad_m"]), 4),
+                "guard_pct": round(float(ov["guard_pct"]), 4),
+                "atk_air_pct": round(float(ov["atk_air_pct"]), 4),
+                "spec_lw_pct": round(float(ov["spec_lw_pct"]), 4),
+                "s3_pct": round(float(ov["s3_pct"]), 4),
+                "fd_win": round(float(by_stg.get("end", {}).get("win", 0.0)), 4),
+                "bf_win": round(float(by_stg.get("battle_field", {}).get("win", 0.0)), 4),
+                "elapsed_s": round(float(eval_out["elapsed_s"]), 1),
+            }
+            ev_score = compute_eval_score(eval_summary)
+            eval_summary["eval_score"] = round(ev_score, 4)
+            eval_history_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(eval_history_path, "a", encoding="utf-8") as ef:
+                ef.write(json.dumps(eval_summary) + "\n")
+            is_new_best = ev_score > best_eval_score
+            if is_new_best:
+                best_eval_score = ev_score
+                save_rl_checkpoint(
+                    eval_best_path, ac, spec_data, update=upd,
+                    total_frames=total_frames, total_matches=total_matches,
+                    metrics=eval_summary,
+                )
+                if use_onnx:
+                    from .onnx_policy import export_onnx_atomic
+                    export_onnx_atomic(ac, eval_best_path.with_suffix(".onnx"))
+            print(
+                f"[rl][eval@{upd:03d}] Lv.9 n={ov['n']} win={eval_summary['win']:.1%} "
+                f"(FD={eval_summary['fd_win']:.0%}/BF={eval_summary['bf_win']:.0%}) "
+                f"dmg={eval_summary['dmg_dealt']:.1f}/{eval_summary['dmg_taken']:.1f} "
+                f"({eval_summary['ratio']:.2f}x) sd={eval_summary['sds']:.2f} "
+                f"off_ad={eval_summary['off_ad_m']:.2f} on_ad={eval_summary['on_ad_m']:.2f} "
+                f"grd={eval_summary['guard_pct']:.2f}% air={eval_summary['atk_air_pct']:.2f}% "
+                f"sp_lw={eval_summary['spec_lw_pct']:.2f}% s3={eval_summary['s3_pct']:.2f}% "
+                f"score={ev_score:.3f}{' [BEST]' if is_new_best else ''} "
+                f"({eval_summary['elapsed_s']:.1f}s)",
+                flush=True,
+            )
+
         if args.refresh_anchor_every > 0 and upd % int(args.refresh_anchor_every) == 0:
-            gate_ok = should_refresh_anchor(cpu_wr, cpu_sd, last_anchor_wr)
-            if guard_anchor_refresh and (value_only or not eval_ready or not gate_ok):
-                la_str = "None" if last_anchor_wr is None else f"{last_anchor_wr:.3f}"
-                print(
-                    f"[rl] ANCHOR REFRESH SKIPPED at upd={upd:03d} "
-                    f"({eval_label} wr={cpu_wr:.3f} last_wr={la_str} sd={cpu_sd:.3f})",
-                    flush=True,
-                )
-            else:
-                anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
-                if best_path.is_file():
-                    shutil.copy2(best_path, anc)
-                    src_desc = f"best({best_path.name})"
+            use_eval_gate = (
+                eval_summary is not None
+                and eval_every > 0
+                and int(args.refresh_anchor_every) == eval_every
+            )
+            if use_eval_gate:
+                assert eval_summary is not None
+                gate_ok = should_refresh_anchor_from_eval(eval_summary, last_anchor_eval_score)
+                if guard_anchor_refresh and (value_only or not gate_ok):
+                    la_str = "None" if last_anchor_eval_score is None else f"{last_anchor_eval_score:.3f}"
+                    print(
+                        f"[rl] ANCHOR REFRESH SKIPPED at upd={upd:03d} "
+                        f"(eval score={eval_summary['eval_score']:.3f} last={la_str} "
+                        f"sd={eval_summary['sds']:.3f} s3={eval_summary['s3_pct']:.2f}%)",
+                        flush=True,
+                    )
                 else:
-                    save_rl_checkpoint(anc, ac, spec_data, update=upd,
-                                       total_frames=total_frames, total_matches=total_matches, metrics=row)
-                    src_desc = "latest"
-                active_anchor = anc
-                if not value_only and eval_ready:
-                    last_anchor_wr = cpu_wr
-                refresh_idx += 1
-                reanchored = True
-                ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
-                ref_actor.eval()
-                next_kl = refresh_kl_sched[min(refresh_idx, len(refresh_kl_sched) - 1)] if refresh_kl_sched else float(args.refresh_kl_coef)
-                print(
-                    f"[rl] RE-ANCHORED KL reference -> {active_anchor} from {src_desc} "
-                    f"(refresh_idx={refresh_idx}, {eval_label} wr={cpu_wr:.3f} sd={cpu_sd:.3f}, next_kl_coef={next_kl})",
-                    flush=True,
-                )
+                    anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
+                    if eval_best_path.is_file():
+                        shutil.copy2(eval_best_path, anc)
+                        src_desc = f"eval_best({eval_best_path.name})"
+                    else:
+                        save_rl_checkpoint(anc, ac, spec_data, update=upd,
+                                           total_frames=total_frames, total_matches=total_matches, metrics=row)
+                        src_desc = "latest"
+                    active_anchor = anc
+                    last_anchor_eval_score = float(eval_summary["eval_score"])
+                    refresh_idx += 1
+                    reanchored = True
+                    ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
+                    ref_actor.eval()
+                    next_kl = refresh_kl_sched[min(refresh_idx, len(refresh_kl_sched) - 1)] if refresh_kl_sched else float(args.refresh_kl_coef)
+                    print(
+                        f"[rl] RE-ANCHORED KL reference -> {active_anchor} from {src_desc} "
+                        f"(refresh_idx={refresh_idx}, eval score={eval_summary['eval_score']:.3f} "
+                        f"sd={eval_summary['sds']:.3f} s3={eval_summary['s3_pct']:.2f}%, next_kl_coef={next_kl})",
+                        flush=True,
+                    )
+            else:
+                gate_ok = should_refresh_anchor(cpu_wr, cpu_sd, last_anchor_wr)
+                if guard_anchor_refresh and (value_only or not eval_ready or not gate_ok):
+                    la_str = "None" if last_anchor_wr is None else f"{last_anchor_wr:.3f}"
+                    print(
+                        f"[rl] ANCHOR REFRESH SKIPPED at upd={upd:03d} "
+                        f"({eval_label} wr={cpu_wr:.3f} last_wr={la_str} sd={cpu_sd:.3f})",
+                        flush=True,
+                    )
+                else:
+                    anc = ckpt_dir / f"rl_anchor_upd{upd:04d}.pt"
+                    if best_path.is_file():
+                        shutil.copy2(best_path, anc)
+                        src_desc = f"best({best_path.name})"
+                    else:
+                        save_rl_checkpoint(anc, ac, spec_data, update=upd,
+                                           total_frames=total_frames, total_matches=total_matches, metrics=row)
+                        src_desc = "latest"
+                    active_anchor = anc
+                    if not value_only and eval_ready:
+                        last_anchor_wr = cpu_wr
+                    refresh_idx += 1
+                    reanchored = True
+                    ref_actor, _, _ = load_bc_checkpoint(active_anchor, device=device)
+                    ref_actor.eval()
+                    next_kl = refresh_kl_sched[min(refresh_idx, len(refresh_kl_sched) - 1)] if refresh_kl_sched else float(args.refresh_kl_coef)
+                    print(
+                        f"[rl] RE-ANCHORED KL reference -> {active_anchor} from {src_desc} "
+                        f"(refresh_idx={refresh_idx}, {eval_label} wr={cpu_wr:.3f} sd={cpu_sd:.3f}, next_kl_coef={next_kl})",
+                        flush=True,
+                    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1008,9 +1164,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--matches-per-update", type=int, default=4)
     ap.add_argument("--start-cpu-level", type=int, default=5)
     ap.add_argument("--cpu-levels", default="", help="optional comma-separated mixed CPU levels (e.g. '7,7,7,9')")
-    ap.add_argument("--cpu-levels-stage2", default="", help="optional stage-2 mixed levels (e.g. '7,9') after lv7>=55%% & sd<=0.4")
+    ap.add_argument("--cpu-levels-stage2", default="", help="optional stage-2 mixed levels (e.g. '7,9') after lv7>=ramp_wr & sd<=ramp_sd")
     ap.add_argument("--selfplay-frac-stage2", type=float, default=-1.0, help="optional stage-2 selfplay_frac at ramp (e.g. 0.75)")
     ap.add_argument("--cpu-ramp-after", type=int, default=25)
+    ap.add_argument("--cpu-ramp-wr", type=float, default=0.55)
+    ap.add_argument("--cpu-ramp-sd", type=float, default=0.40)
     ap.add_argument("--exploiter-target", default="", help="frozen checkpoint path for 100%% exploiter RL cycle")
     ap.add_argument("--use-onnx", action="store_true", help="export & run single-call ONNX Runtime inference in rollout workers")
     ap.add_argument("--seed-pool-from-init", action="store_true", help="seed empty PFSP pool with init_ckpt at update 0")
@@ -1048,6 +1206,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-freeze-cstick-head", dest="freeze_cstick_head", action="store_false")
     ap.add_argument("--guard-anchor-refresh", action="store_true", help="only refresh KL anchor when rolling score improves")
     ap.add_argument("--eval-window", type=int, default=40, help="rolling match window for rl_league_best.pt & anchor gate")
+    ap.add_argument("--eval-every", type=int, default=0, help="run fixed-seed Lv.9 eval every N updates (0=disabled)")
+    ap.add_argument("--eval-matches", type=int, default=20, help="total matches per periodic eval (split across --stages)")
+    ap.add_argument("--eval-seeds-start", type=int, default=8000, help="starting seed for periodic eval")
+    ap.add_argument("--eval-worker-base-id", type=int, default=0, help="worker base id for periodic eval (default worker_base_id+100)")
+    ap.add_argument("--eval-history-jsonl", default="", help="path for periodic eval JSONL log")
     ap.add_argument("--actor-lr", type=float, default=2.5e-5)
     ap.add_argument("--actor-lr-end", type=float, default=None, help="optional LR decay target over final 30%% of updates")
     ap.add_argument("--critic-lr", type=float, default=1e-4)
