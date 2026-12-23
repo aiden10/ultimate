@@ -152,6 +152,7 @@ class StatefulSequenceLoader:
         seq_len: int = 128,
         burn_in_frames: int = 16,
         mirror_prob: float = 0.5,
+        opp_delay_frames: int = 0,
         shuffle: bool = True,
         seed: int = 0,
         device: str | torch.device = "cpu",
@@ -162,6 +163,7 @@ class StatefulSequenceLoader:
         self.seq_len = int(seq_len)
         self.burn_in_frames = int(burn_in_frames)
         self.mirror_prob = float(mirror_prob)
+        self.opp_delay_frames = max(0, int(opp_delay_frames))
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
         self.device = torch.device(device)
@@ -231,11 +233,39 @@ class StatefulSequenceLoader:
                 take = min(L, e - pos)
                 end_pos = pos + take
 
-                cont[i, :take] = data["cont"][pos:end_pos].to(torch.float32)
-                self_status[i, :take] = data["self_status"][pos:end_pos].to(torch.long)
-                opp_status[i, :take] = data["opp_status"][pos:end_pos].to(torch.long)
-                self_motion[i, :take] = data["self_motion"][pos:end_pos].to(torch.long)
-                opp_motion[i, :take] = data["opp_motion"][pos:end_pos].to(torch.long)
+                if self.opp_delay_frames > 0:
+                    ts = torch.arange(pos, end_pos, dtype=torch.long)
+                    td = torch.clamp(ts - self.opp_delay_frames, min=s)
+                    c_t = data["cont"][ts].to(torch.float32)
+                    c_d = data["cont"][td].to(torch.float32)
+                    c_out = c_t.clone()
+                    # Replace opponent fighter block + opponent-relative features (exact parity with live split delay).
+                    c_out[:, 20:40] = c_d[:, 20:40]
+                    sx = c_t[:, 0] * 100.0
+                    sy = c_t[:, 1] * 100.0
+                    ox = c_d[:, 20] * 100.0
+                    oy = c_d[:, 21] * 100.0
+                    dx = ox - sx
+                    dy = oy - sy
+                    c_out[:, 40] = dx / 100.0
+                    c_out[:, 41] = dy / 100.0
+                    c_out[:, 42] = torch.hypot(dx, dy) / 100.0
+                    c_out[:, 45] = c_d[:, 45]
+                    c_out[:, 46] = c_d[:, 46]
+                    if c_out.shape[-1] >= 54:
+                        c_out[:, 49] = c_d[:, 49]
+                        c_out[:, 52] = ((c_d[:, 49] > 0.5) & (oy > sy + 5.0)).to(torch.float32)
+                    cont[i, :take] = c_out.to(torch.float16).to(torch.float32)
+                    self_status[i, :take] = data["self_status"][pos:end_pos].to(torch.long)
+                    opp_status[i, :take] = data["opp_status"][td].to(torch.long)
+                    self_motion[i, :take] = data["self_motion"][pos:end_pos].to(torch.long)
+                    opp_motion[i, :take] = data["opp_motion"][td].to(torch.long)
+                else:
+                    cont[i, :take] = data["cont"][pos:end_pos].to(torch.float32)
+                    self_status[i, :take] = data["self_status"][pos:end_pos].to(torch.long)
+                    opp_status[i, :take] = data["opp_status"][pos:end_pos].to(torch.long)
+                    self_motion[i, :take] = data["self_motion"][pos:end_pos].to(torch.long)
+                    opp_motion[i, :take] = data["opp_motion"][pos:end_pos].to(torch.long)
                 self_char[i, :take] = data["self_char"][pos:end_pos].to(torch.long)
                 opp_char[i, :take] = data["opp_char"][pos:end_pos].to(torch.long)
                 stage_idx[i, :take] = data["stage_idx"][pos:end_pos].to(torch.long)

@@ -241,8 +241,10 @@ def finetune(args) -> Dict[str, float]:
     warmup_steps = max(1, int(0.05 * total_steps))
     min_lr = float(args.lr) * 0.2
 
+    opp_delay_frames = max(0, int(getattr(args, "opp_delay_frames", 0)))
     print(f"[human_ft] human_trajs={meta['num_trajectories']} frames={meta['num_frames']} "
-          f"total_shards={len(train_shards)} epochs={args.epochs} kl_coef={args.kl_coef}", flush=True)
+          f"opp_delay={opp_delay_frames}f total_shards={len(train_shards)} "
+          f"epochs={args.epochs} kl_coef={args.kl_coef}", flush=True)
 
     global_step = 0
     for epoch in range(1, int(args.epochs) + 1):
@@ -252,6 +254,7 @@ def finetune(args) -> Dict[str, float]:
             store, spec,
             batch_size=int(args.batch_size), seq_len=int(args.seq_len),
             burn_in_frames=int(args.burn_in_frames), mirror_prob=float(args.mirror_prob),
+            opp_delay_frames=opp_delay_frames,
             shuffle=True, seed=int(args.seed) + epoch, device=device,
         )
         hx = None
@@ -308,7 +311,11 @@ def finetune(args) -> Dict[str, float]:
                 tr_w += denom
             global_step += 1
 
-        val_m = evaluate(model, val_shards, spec, batch_size=int(args.batch_size), seq_len=int(args.seq_len), device=device) if val_shards else {}
+        val_m = evaluate(
+            model, val_shards, spec,
+            batch_size=int(args.batch_size), seq_len=int(args.seq_len),
+            opp_delay_frames=opp_delay_frames, device=device,
+        ) if val_shards else {}
         print(f"[human_ft] ep={epoch} tr={tr_sum / max(1.0, tr_w):.4f} "
               f"val={val_m.get('val_loss', -1):.4f} ({time.monotonic() - t0:.1f}s)", flush=True)
 
@@ -342,6 +349,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seq-len", type=int, default=128)
     ap.add_argument("--burn-in-frames", type=int, default=16)
     ap.add_argument("--mirror-prob", type=float, default=0.5)
+    ap.add_argument("--opp-delay-frames", type=int, default=0,
+                    help="offline split delay: shift only opponent+relative obs back by N frames (e.g. 12)")
     ap.add_argument("--span-dropout", type=float, default=0.4)
     ap.add_argument("--input-noise-std", type=float, default=0.015)
     ap.add_argument("--kl-coef", type=float, default=0.08)

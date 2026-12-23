@@ -579,13 +579,14 @@ def train_rl(args) -> None:
     refresh_idx = -1
     lv7_hist_wins: Deque[float] = collections.deque(maxlen=20)
     lv7_hist_sds: Deque[float] = collections.deque(maxlen=20)
-    # Fixed-opponent rolling evaluation history (maxlen=20) keyed by CPU level (or "selfplay" in exploiter mode).
+    eval_window = max(1, int(getattr(args, "eval_window", 40)))
+    # Fixed-opponent rolling evaluation history (default maxlen=40 to reduce winner's curse).
     eval_cpu_hist: Dict[int, Dict[str, Deque[float]]] = {}
     eval_sp_hist: Dict[str, Deque[float]] = {
-        "wins": collections.deque(maxlen=20),
-        "dealt": collections.deque(maxlen=20),
-        "taken": collections.deque(maxlen=20),
-        "sds": collections.deque(maxlen=20),
+        "wins": collections.deque(maxlen=eval_window),
+        "dealt": collections.deque(maxlen=eval_window),
+        "taken": collections.deque(maxlen=eval_window),
+        "sds": collections.deque(maxlen=eval_window),
     }
     stage2_levels = str(getattr(args, "cpu_levels_stage2", "") or "").strip()
     stage2_sp_frac = float(getattr(args, "selfplay_frac_stage2", -1.0))
@@ -749,10 +750,10 @@ def train_rl(args) -> None:
                             lv7_hist_sds.append(float(st.get("sds", 0)))
                         if st.get("won") is not None:
                             lh = eval_cpu_hist.setdefault(lv_k, {
-                                "wins": collections.deque(maxlen=20),
-                                "dealt": collections.deque(maxlen=20),
-                                "taken": collections.deque(maxlen=20),
-                                "sds": collections.deque(maxlen=20),
+                                "wins": collections.deque(maxlen=eval_window),
+                                "dealt": collections.deque(maxlen=eval_window),
+                                "taken": collections.deque(maxlen=eval_window),
+                                "sds": collections.deque(maxlen=eval_window),
                             })
                             lh["wins"].append(1.0 if st["won"] else 0.0)
                             lh["dealt"].append(float(st.get("dmg_dealt", 0.0)))
@@ -1046,6 +1047,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--freeze-cstick-head", dest="freeze_cstick_head", action="store_true", default=True)
     ap.add_argument("--no-freeze-cstick-head", dest="freeze_cstick_head", action="store_false")
     ap.add_argument("--guard-anchor-refresh", action="store_true", help="only refresh KL anchor when rolling score improves")
+    ap.add_argument("--eval-window", type=int, default=40, help="rolling match window for rl_league_best.pt & anchor gate")
     ap.add_argument("--actor-lr", type=float, default=2.5e-5)
     ap.add_argument("--actor-lr-end", type=float, default=None, help="optional LR decay target over final 30%% of updates")
     ap.add_argument("--critic-lr", type=float, default=1e-4)

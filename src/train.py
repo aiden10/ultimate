@@ -113,6 +113,7 @@ def evaluate(
     seq_len: int = 128,
     burn_in_frames: int = 16,
     max_shards_in_ram: int = 32,
+    opp_delay_frames: int = 0,
     device: torch.device,
 ) -> Dict[str, float]:
     """Honest validation with ``target_buttons=None`` (no teacher forcing)."""
@@ -133,7 +134,8 @@ def evaluate(
         loader = StatefulSequenceLoader(
             store, spec,
             batch_size=batch_size, seq_len=seq_len, burn_in_frames=burn_in_frames,
-            mirror_prob=0.0, shuffle=False, seed=0, device=device,
+            mirror_prob=0.0, opp_delay_frames=opp_delay_frames,
+            shuffle=False, seed=0, device=device,
         )
         hx: Optional[torch.Tensor] = None
         for batch in loader:
@@ -239,8 +241,12 @@ def train(args) -> Dict[str, float]:
         model.encoder.input_noise_std = input_noise_std
         model.train()
     else:
+        mc = dict(spec.to_model_config())
+        probe_blob = torch.load(train_shards[0], map_location="cpu", weights_only=False)
+        mc["cont_dim"] = int(probe_blob["cont"].shape[-1])
+        del probe_blob
         model = UltimateBCModel(
-            spec.to_model_config(),
+            mc,
             hidden_dim=int(args.hidden_dim),
             num_layers=int(args.num_layers),
             dropout=dropout,
@@ -255,8 +261,10 @@ def train(args) -> Dict[str, float]:
             model.head.cstick_head[-1].weight.zero_()
             model.head.cstick_head[-1].bias.copy_(torch.tensor([10.0, -10.0, -10.0, -10.0, -10.0], device=device))
 
+    opp_delay_frames = max(0, int(getattr(args, "opp_delay_frames", 0)))
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[train] params={n_params:,} hidden={model.hidden_dim} device={device} "
+    print(f"[train] params={n_params:,} cont_dim={model.encoder.cont_dim} hidden={model.hidden_dim} "
+          f"opp_delay={opp_delay_frames}f device={device} "
           f"train_shards={len(train_shards)} val_shards={len(val_shards)}", flush=True)
 
     optimizer = torch.optim.AdamW(
@@ -302,6 +310,7 @@ def train(args) -> Dict[str, float]:
                 seq_len=int(args.seq_len),
                 burn_in_frames=0 if args.overfit_shard else int(args.burn_in_frames),
                 mirror_prob=mirror_prob,
+                opp_delay_frames=opp_delay_frames,
                 shuffle=not args.overfit_shard,
                 seed=args.seed + epoch * 1009 + g_idx,
                 device=device,
@@ -359,6 +368,7 @@ def train(args) -> Dict[str, float]:
             batch_size=int(args.batch_size), seq_len=int(args.seq_len),
             burn_in_frames=0 if args.overfit_shard else int(args.burn_in_frames),
             max_shards_in_ram=int(args.max_shards_in_ram),
+            opp_delay_frames=opp_delay_frames,
             device=device,
         )
         elapsed = time.monotonic() - t0
@@ -420,6 +430,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--span-dropout-max", type=int, default=16)
     ap.add_argument("--input-noise-std", type=float, default=0.015)
     ap.add_argument("--mirror-prob", type=float, default=0.5)
+    ap.add_argument("--opp-delay-frames", type=int, default=0,
+                    help="offline split delay: shift only opponent+relative obs back by N frames (e.g. 12)")
     ap.add_argument("--offstage-loss-weight", type=float, default=4.0)
     ap.add_argument("--button-onset-weight", type=float, default=2.0)
     ap.add_argument("--max-frame-weight", type=float, default=6.0)

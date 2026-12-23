@@ -35,6 +35,7 @@ def _load_or_create_split(
     split_path: Path,
     *,
     val_frac: float = 0.1,
+    val_count: int = 0,
     seed: int = 42,
 ) -> Tuple[List[Path], List[Path]]:
     """Persist and reuse a locked match-level train/val split keyed by filename stem."""
@@ -56,12 +57,16 @@ def _load_or_create_split(
     stems = sorted(by_stem.keys())
     rng = random.Random(int(seed))
     rng.shuffle(stems)
-    n_val = max(1, int(round(len(stems) * float(val_frac)))) if len(stems) >= 2 else 0
+    if int(val_count) > 0 and len(stems) >= 2:
+        n_val = min(len(stems) - 1, max(1, int(val_count)))
+    else:
+        n_val = max(1, int(round(len(stems) * float(val_frac)))) if len(stems) >= 2 else 0
     val_stems = sorted(stems[:n_val])
     train_stems = sorted(stems[n_val:])
     _atomic_write_json(split_path, {
         "seed": int(seed),
         "val_frac": float(val_frac),
+        "val_count": int(n_val),
         "train": train_stems,
         "val": val_stems,
     })
@@ -94,13 +99,15 @@ def _save_shard(
         arr = np.concatenate([tr[k] for tr in trajectories], axis=0)
         payload[k] = torch.from_numpy(arr)
     payload["replay_starts"] = torch.from_numpy(replay_starts)
+    mc = dict(spec.to_model_config())
+    mc["cont_dim"] = int(payload["cont"].shape[-1])
     meta = {
         "split": split,
         "shard_idx": int(shard_idx),
         "num_trajectories": len(trajectories),
         "num_frames": total_frames,
         "valid_frames": int(payload["valid_mask"].sum().item()),
-        "model_config": spec.to_model_config(),
+        "model_config": mc,
     }
     payload["meta"] = meta
 
@@ -123,6 +130,7 @@ def convert_split(
     sd_mask_max_percent: float = 45.0,
     balance_opponents: bool = False,
     counterplay_weight: float = 0.30,
+    include_platforms: bool = False,
 ) -> List[Dict[str, Any]]:
     # Clear old shards for this split before writing fresh ones.
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -206,6 +214,7 @@ def convert_split(
                 ep, port, spec,
                 mask_sd_frames=mask_sd_frames,
                 sd_mask_max_percent=sd_mask_max_percent,
+                include_platforms=include_platforms,
             )
             sw = float(weight_lookup.get((path, port), 1.0))
             tr["sample_weight"] = np.full((tr["cont"].shape[0],), sw, dtype=np.float32)
@@ -227,6 +236,10 @@ def main(argv=None) -> int:
     ap.add_argument("--split-path", type=Path, default=DEFAULT_SPLIT_PATH)
     ap.add_argument("--target", default="ganon")
     ap.add_argument("--val-frac", type=float, default=0.1)
+    ap.add_argument("--val-count", type=int, default=0,
+                    help="if >0, lock an exact number of val matches instead of val-frac (e.g. 100)")
+    ap.add_argument("--include-platforms", action="store_true",
+                    help="encode 54-dim continuous features including 6 Battlefield platform columns")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--shard-size-matches", type=int, default=50)
     ap.add_argument("--mask-sd-frames", type=int, default=120)
@@ -246,7 +259,7 @@ def main(argv=None) -> int:
         raise FileNotFoundError(f"no .npz files found in {args.raw_dir}")
 
     train_paths, val_paths = _load_or_create_split(
-        paths, args.split_path, val_frac=args.val_frac, seed=args.seed,
+        paths, args.split_path, val_frac=args.val_frac, val_count=int(args.val_count), seed=args.seed,
     )
     train_metas = convert_split(
         train_paths, args.out_dir / "train_shards", spec,
@@ -256,6 +269,7 @@ def main(argv=None) -> int:
         sd_mask_max_percent=args.sd_mask_max_percent,
         balance_opponents=bool(args.balance_opponents),
         counterplay_weight=float(args.counterplay_weight),
+        include_platforms=bool(args.include_platforms),
     )
     val_metas = convert_split(
         val_paths, args.out_dir / "val_shards", spec,
@@ -263,6 +277,7 @@ def main(argv=None) -> int:
         shard_size_matches=args.shard_size_matches,
         mask_sd_frames=args.mask_sd_frames,
         sd_mask_max_percent=args.sd_mask_max_percent,
+        include_platforms=bool(args.include_platforms),
     )
     t_frames = sum(m["num_frames"] for m in train_metas)
     v_frames = sum(m["num_frames"] for m in val_metas)
