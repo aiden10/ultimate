@@ -640,9 +640,10 @@ def train_rl(args) -> None:
     if raw_eval_hist:
         eval_history_path = Path(raw_eval_hist)
     else:
-        stem = metrics_path.stem
+        mp = Path(args.metrics_csv)
+        stem = mp.stem
         base_stem = stem[:-8] if stem.endswith("_metrics") else stem
-        eval_history_path = metrics_path.with_name(f"{base_stem}_eval_history.jsonl")
+        eval_history_path = mp.with_name(f"{base_stem}_eval_history.jsonl")
     best_eval_score = -1e9
     last_anchor_eval_score: Optional[float] = None
     active_anchor = anchor_path
