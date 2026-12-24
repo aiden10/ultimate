@@ -460,7 +460,11 @@ def run_eval(args) -> Dict[str, float]:
 
     if not all_stats:
         return {}
-    agg = {k: float(np.mean([s[k] for s in all_stats])) for k in all_stats[0]}
+    agg = {
+        k: float(np.mean([float(s[k]) for s in all_stats]))
+        for k, v in all_stats[0].items()
+        if isinstance(v, (int, float, np.number)) and not isinstance(v, bool)
+    }
     ratio = agg["dmg_dealt"] / max(1e-6, agg["dmg_taken"])
     print(
         f"[eval] SUMMARY ({len(all_stats)} matches vs Lv.{args.cpu_level} {args.opponent} on {args.stage}): "
