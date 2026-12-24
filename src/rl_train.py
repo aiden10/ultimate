@@ -240,6 +240,7 @@ def ppo_update(
     ent_coef_btn: float = 0.004,
     ent_coef_main: float = 0.0015,
     include_cstick_entropy: bool = False,
+    mask_entropy_actionable: bool = False,
     kl_coef: float = 0.04,
     target_kl: float = 0.05,
     grad_clip: float = 1.0,
@@ -282,6 +283,7 @@ def ppo_update(
     ent_vals: List[float] = []
     ent_btn_vals: List[float] = []
     ent_main_vals: List[float] = []
+    actionable_fracs: List[float] = []
     kl_refs: List[float] = []
     approx_kls: List[float] = []
     clip_fracs: List[float] = []
@@ -317,6 +319,26 @@ def ppo_update(
             mb = _collate_chunks([chunks[i] for i in mb_idxs], device)
             mask = mb["mask"]
             denom = torch.clamp(mask.sum(), min=1.0)
+            if mask_entropy_actionable:
+                # src/encoding.py: 16 = is_stop, 18 = hitstun/60, 19 = shieldstun/30
+                cont = mb["cont"]
+                actionable = (
+                    (cont[..., 16] < 0.5)
+                    & (cont[..., 18] <= 1e-4)
+                    & (cont[..., 19] <= 1e-4)
+                ).float()
+                ent_mask_cand = mask * actionable
+                ent_denom_cand = ent_mask_cand.sum()
+                actionable_fracs.append(float(ent_denom_cand.item() / denom.item()))
+                if float(ent_denom_cand.item()) >= 1.0:
+                    ent_mask = ent_mask_cand
+                    ent_denom = ent_denom_cand
+                else:
+                    ent_mask = mask
+                    ent_denom = denom
+            else:
+                ent_mask = mask
+                ent_denom = denom
 
             norm_adv = (mb["advantage"] - adv_mean) / adv_std
             ret_tgt = ac.ret_norm.normalize(mb["return"]) if ac.ret_norm is not None else mb["return"]
@@ -329,8 +351,8 @@ def ppo_update(
                     return_split_entropy=True,
                     include_cstick_entropy=include_cstick_entropy,
                 )
-                ent_btn_loss = (ent_btn_t * mask).sum() / denom
-                ent_main_loss = (ent_main_t * mask).sum() / denom
+                ent_btn_loss = (ent_btn_t * ent_mask).sum() / ent_denom
+                ent_main_loss = (ent_main_t * ent_mask).sum() / ent_denom
             else:
                 new_logp, entropy, raw_val, h_act, _ = ac.evaluate_actions(
                     mb, mb["hx_init"],
@@ -342,13 +364,15 @@ def ppo_update(
                 ent_main_loss = None
 
             vf_loss = ((raw_val - ret_tgt) ** 2 * mask).sum() / denom
+            if not torch.isfinite(vf_loss):
+                raise FloatingPointError(f"Non-finite vf_loss={vf_loss.item()}")
             if value_only:
                 critic_opt.zero_grad(set_to_none=True)
                 vf_loss.backward()
                 torch.nn.utils.clip_grad_norm_(ac.critic.parameters(), float(grad_clip))
                 critic_opt.step()
                 vf_losses.append(float(vf_loss.item()))
-                ent_vals.append(float((entropy * mask).sum().item() / denom.item()))
+                ent_vals.append(float((entropy * ent_mask).sum().item() / ent_denom.item()))
                 if ent_btn_loss is not None and ent_main_loss is not None:
                     ent_btn_vals.append(float(ent_btn_loss.item()))
                     ent_main_vals.append(float(ent_main_loss.item()))
@@ -359,7 +383,7 @@ def ppo_update(
             surr1 = ratio * norm_adv
             surr2 = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps)) * norm_adv
             pg_loss = -(torch.min(surr1, surr2) * mask).sum() / denom
-            ent_loss = (entropy * mask).sum() / denom
+            ent_loss = (entropy * ent_mask).sum() / ent_denom
 
             with torch.no_grad():
                 h_ref, _ = forward_bc_reference_logits(
@@ -373,6 +397,11 @@ def ppo_update(
             else:
                 ent_term = float(ent_coef) * ent_loss
             total_loss = pg_loss + float(vf_coef) * vf_loss - ent_term + float(kl_coef) * kl_ref_loss
+            if not torch.isfinite(total_loss):
+                raise FloatingPointError(
+                    f"Non-finite total_loss={total_loss.item()} "
+                    f"(pg={pg_loss.item()}, vf={vf_loss.item()}, ent={ent_term.item()}, kl={kl_ref_loss.item()})"
+                )
 
             actor_opt.zero_grad(set_to_none=True)
             critic_opt.zero_grad(set_to_none=True)
@@ -411,6 +440,7 @@ def ppo_update(
         "entropy": float(np.mean(ent_vals)) if ent_vals else 0.0,
         "ent_btn": float(np.mean(ent_btn_vals)) if ent_btn_vals else 0.0,
         "ent_main": float(np.mean(ent_main_vals)) if ent_main_vals else 0.0,
+        "actionable_frac": float(np.mean(actionable_fracs)) if actionable_fracs else 1.0,
         "bc_kl": float(np.mean(kl_refs)) if kl_refs else bc_kl_init,
         "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
         "clip_frac": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
@@ -647,6 +677,13 @@ def train_rl(args) -> None:
     write_hdr = not metrics_path.is_file()
 
     adaptive_entropy = bool(getattr(args, "adaptive_entropy", False))
+    mask_ent_act = bool(getattr(args, "mask_entropy_actionable", False))
+    anchor_max_s3 = float(getattr(args, "anchor_max_s3", 4.5))
+    exp_stop_wr = float(getattr(args, "exploiter_stop_wr", 0.0))
+    exp_stop_sd = float(getattr(args, "exploiter_stop_sd", 0.30))
+    exp_stop_win = max(1, int(getattr(args, "exploiter_stop_window", 32)))
+    exp_recent_wins: Deque[float] = collections.deque(maxlen=exp_stop_win)
+    exp_recent_sds: Deque[float] = collections.deque(maxlen=exp_stop_win)
     ent_coef_btn = float(getattr(args, "ent_btn_init", 0.004))
     ent_coef_main = float(getattr(args, "ent_main_init", 0.0015))
     guard_anchor_refresh = bool(getattr(args, "guard_anchor_refresh", False))
@@ -784,6 +821,8 @@ def train_rl(args) -> None:
                             eval_sp_hist["dealt"].append(float(st.get("dmg_dealt", 0.0)))
                             eval_sp_hist["taken"].append(float(st.get("dmg_taken", 0.0)))
                             eval_sp_hist["sds"].append(float(st.get("sds", 0.0)))
+                            exp_recent_wins.append(1.0 if st["won"] else 0.0)
+                            exp_recent_sds.append(float(st.get("sds", 0.0)))
                     else:
                         curr.record_cpu(st.get("won"), int(st.get("sds", 0)))
                         lv_k = int(ms.cpu_level)
@@ -829,6 +868,7 @@ def train_rl(args) -> None:
             ent_coef_btn=ent_coef_btn,
             ent_coef_main=ent_coef_main,
             include_cstick_entropy=not freeze_cstick,
+            mask_entropy_actionable=mask_ent_act,
             kl_coef=kl_coef,
             target_kl=float(args.target_kl),
             grad_clip=float(args.grad_clip),
@@ -911,6 +951,7 @@ def train_rl(args) -> None:
             "ent_main": round(ppo_m["ent_main"], 4),
             "ent_coef_btn": round(ent_coef_btn, 5),
             "ent_coef_main": round(ent_coef_main, 5),
+            "actionable_frac": round(ppo_m["actionable_frac"], 4),
             "bc_kl": round(ppo_m["bc_kl"], 5),
             "kl_coef": round(kl_coef, 4),
             "approx_kl": round(ppo_m["approx_kl"], 5),
@@ -921,6 +962,7 @@ def train_rl(args) -> None:
         ent_str = (
             f"ent_b={ppo_m['ent_btn']:.3f} ent_m={ppo_m['ent_main']:.3f} "
             f"cb={ent_coef_btn:.4f} cm={ent_coef_main:.4f}"
+            + (f" act={ppo_m['actionable_frac']:.2f}" if mask_ent_act else "")
             if adaptive_entropy
             else f"ent={ppo_m['entropy']:.3f}"
         )
@@ -1003,7 +1045,11 @@ def train_rl(args) -> None:
         if eval_every > 0 and upd % eval_every == 0:
             from tools.eval_matrix import run_eval_matrix
 
-            eval_stages = stages if stages else ["end", "battle_field"]
+            uniq_stages = list(dict.fromkeys(stages))
+            if "end" in uniq_stages and "battle_field" in uniq_stages and len(uniq_stages) == 2:
+                eval_stages = ["end", "battle_field"]
+            else:
+                eval_stages = uniq_stages if uniq_stages else ["end", "battle_field"]
             repeats_per_stage = max(1, eval_matches // max(1, len(eval_stages)))
             eval_out = run_eval_matrix(
                 str(latest_path),
@@ -1049,6 +1095,12 @@ def train_rl(args) -> None:
             with open(eval_history_path, "a", encoding="utf-8") as ef:
                 ef.write(json.dumps(eval_summary) + "\n")
             is_new_best = ev_score > best_eval_score
+            ver_eval_path = ckpt_dir / f"rl_eval_upd{upd:04d}.pt"
+            save_rl_checkpoint(
+                ver_eval_path, ac, spec_data, update=upd,
+                total_frames=total_frames, total_matches=total_matches,
+                metrics=eval_summary,
+            )
             if is_new_best:
                 best_eval_score = ev_score
                 save_rl_checkpoint(
@@ -1080,7 +1132,11 @@ def train_rl(args) -> None:
             )
             if use_eval_gate:
                 assert eval_summary is not None
-                gate_ok = should_refresh_anchor_from_eval(eval_summary, last_anchor_eval_score)
+                gate_ok = should_refresh_anchor_from_eval(
+                    eval_summary,
+                    last_anchor_eval_score,
+                    max_s3_pct=anchor_max_s3,
+                )
                 if guard_anchor_refresh and (value_only or not gate_ok):
                     la_str = "None" if last_anchor_eval_score is None else f"{last_anchor_eval_score:.3f}"
                     print(
@@ -1143,6 +1199,18 @@ def train_rl(args) -> None:
                         flush=True,
                     )
 
+        if (exp_stop_wr > 0.0 and exploiter_active and not value_only
+                and len(exp_recent_wins) >= exp_stop_win):
+            ew = sum(exp_recent_wins) / len(exp_recent_wins)
+            esd = sum(exp_recent_sds) / max(1, len(exp_recent_sds))
+            if ew >= exp_stop_wr and esd <= exp_stop_sd:
+                print(
+                    f"[rl] EXPLOITER EARLY STOP at upd={upd:03d} "
+                    f"(rolling {len(exp_recent_wins)} wr={ew:.1%} >= {exp_stop_wr:.1%}, sd={esd:.2f} <= {exp_stop_sd:.2f})",
+                    flush=True,
+                )
+                break
+
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1170,6 +1238,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cpu-ramp-wr", type=float, default=0.55)
     ap.add_argument("--cpu-ramp-sd", type=float, default=0.40)
     ap.add_argument("--exploiter-target", default="", help="frozen checkpoint path for 100%% exploiter RL cycle")
+    ap.add_argument("--exploiter-stop-wr", type=float, default=0.0, help="optional rolling WR early-stop for exploiter (0=off)")
+    ap.add_argument("--exploiter-stop-sd", type=float, default=0.30, help="max rolling SD for exploiter early-stop")
+    ap.add_argument("--exploiter-stop-window", type=int, default=32, help="rolling match count for exploiter early-stop")
     ap.add_argument("--use-onnx", action="store_true", help="export & run single-call ONNX Runtime inference in rollout workers")
     ap.add_argument("--seed-pool-from-init", action="store_true", help="seed empty PFSP pool with init_ckpt at update 0")
     ap.add_argument("--seed-pinned-pool", default="", help="comma-separated checkpoint paths to pin permanently in PFSP pool")
@@ -1193,6 +1264,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.003)
     ap.add_argument("--adaptive-entropy", action="store_true", help="use split adaptive entropy controllers for btn and main_stick")
+    ap.add_argument("--mask-entropy-actionable", action="store_true", help="mask entropy loss & tracker to actionable frames (no hitlag/hitstun/shieldstun)")
     ap.add_argument("--target-ent-btn", type=float, default=0.16)
     ap.add_argument("--target-ent-main", type=float, default=0.34)
     ap.add_argument("--ent-btn-init", type=float, default=0.004)
@@ -1205,6 +1277,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--freeze-cstick-head", dest="freeze_cstick_head", action="store_true", default=True)
     ap.add_argument("--no-freeze-cstick-head", dest="freeze_cstick_head", action="store_false")
     ap.add_argument("--guard-anchor-refresh", action="store_true", help="only refresh KL anchor when rolling score improves")
+    ap.add_argument("--anchor-max-s3", type=float, default=4.5, help="max s3_pct allowed by eval-driven anchor refresh gate")
     ap.add_argument("--eval-window", type=int, default=40, help="rolling match window for rl_league_best.pt & anchor gate")
     ap.add_argument("--eval-every", type=int, default=0, help="run fixed-seed Lv.9 eval every N updates (0=disabled)")
     ap.add_argument("--eval-matches", type=int, default=20, help="total matches per periodic eval (split across --stages)")
