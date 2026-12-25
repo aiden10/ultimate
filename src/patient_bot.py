@@ -202,11 +202,11 @@ class PatientBot:
         self_sid = int(sp.status_id)
         edge_x = float(bounds.get("edge_x", abs(float(bounds["right_edge"]))))
         opp_side = 1.0 if float(op.x) >= 0.0 else -1.0
-        # Desired ledge-trap anchor: ~22..34 units inside nearest stage edge on opponent's side.
-        near_x = opp_side * (edge_x - 22.0)
-        far_x = opp_side * (edge_x - 34.0)
+        # Desired ledge-trap anchor: ~18..30 units inside nearest stage edge on opponent's side.
+        near_x = opp_side * (edge_x - 18.0)
+        far_x = opp_side * (edge_x - 30.0)
         lo_x, hi_x = (min(near_x, far_x), max(near_x, far_x))
-        target_x = opp_side * (edge_x - 28.0)
+        target_x = opp_side * (edge_x - 24.0)
         sx_pos = float(sp.x)
         in_zone = (lo_x <= sx_pos <= hi_x)
 
@@ -214,13 +214,13 @@ class PatientBot:
         if self._sh_dair_frames >= 0:
             return self._step_sh_dair(opp_side)
 
-        # Immediate punish on CLIFF_ATTACK recovery or GUARD_DAMAGE.
+        # Immediate punish on CLIFF_ATTACK recovery or shield on active CLIFF_ATTACK even while closing in.
         if self_sid == GUARD_DAMAGE_STATUS_ID:
             self._shield_hold = max(self._shield_hold, 2)
             return self._act(BTN_GUARD, 0.0, 0.0)
-        if self._opp_prev_sid == CLIFF_ATTACK_STATUS_ID and opp_sid != CLIFF_ATTACK_STATUS_ID and abs_dx < 68.0:
+        if self._opp_prev_sid == CLIFF_ATTACK_STATUS_ID and opp_sid != CLIFF_ATTACK_STATUS_ID and abs_dx < 72.0:
             return self._start_punish(self._choose_punish(abs_dx, ledge=True), abs_dx, dir_to_opp)
-        if opp_sid == CLIFF_ATTACK_STATUS_ID and abs_dx < 68.0:
+        if opp_sid == CLIFF_ATTACK_STATUS_ID and abs_dx < 76.0:
             self._shield_hold = 14
             return self._act(BTN_GUARD, 0.0, 0.0)
 
@@ -318,11 +318,17 @@ class PatientBot:
                 )
             return self._act(BTN_GUARD, 0.0, 0.0)
 
-        # 5. Immediate punish on exiting CLIFF_ATTACK (120) or any opponent smash status (45..53) within |dx| < 85.
-        if on_ground and prev_opp_sid == CLIFF_ATTACK_STATUS_ID and opp_sid != CLIFF_ATTACK_STATUS_ID and abs_dx < 68.0:
+        # 5. Immediate punish on exiting CLIFF_ATTACK (120), or smart smash punish on ALL smash statuses (45..53).
+        #    When opponent starts a smash right in front of us (|dx| < 52 on startup 45/48/51), shield to grab
+        #    free OoS punish; on charge/endlag (46/47/49/50/52/53) or mid-range (52..85), dash in to punish!
+        if on_ground and prev_opp_sid == CLIFF_ATTACK_STATUS_ID and opp_sid != CLIFF_ATTACK_STATUS_ID and abs_dx < 72.0:
             self._shield_hold = 0
             return self._start_punish(self._choose_punish(abs_dx, ledge=True), abs_dx, dir_to_opp)
         if on_ground and opp_sid in SMASH_STATUS_IDS and abs_dx < 85.0:
+            if opp_sid in (45, 48, 51) and abs_dx < 52.0:
+                self._shield_hold = 12
+                self._bait_frames = 0
+                return self._act(BTN_GUARD, 0.0, 0.0)
             return self._start_punish(self._choose_punish(abs_dx, oos=False), abs_dx, dir_to_opp)
 
         # 6. Active Ledge-Trap Mode whenever opponent is offstage or in CLIFF_WAIT (118).
@@ -330,6 +336,12 @@ class PatientBot:
             self._bait_frames = 0
             return self._step_ledge_trap(sp, op, bounds, abs_dx, dir_to_opp)
         self._sh_dair_frames = -1
+
+        # 6b. Anti-stall on Battlefield platforms: if opponent camps above us, jump up with Up-Air/attack.
+        if on_ground and (float(op.y) - float(sp.y)) > 18.0 and abs_dx < 38.0 and (self._frames - self._last_jump_frame) > 25:
+            self._last_jump_frame = self._frames
+            self._bait_frames = 0
+            return self._act(BTN_JUMP, dir_to_opp * 0.4, 0.0)
 
         # 7. Shield when opponent dashes close (|dx| < 28) or triggers CLIFF_ATTACK (120).
         if on_ground and abs_dx < 28.0 and (opp_sid in DASH_STATUS_IDS or abs_dx < 20.0):
