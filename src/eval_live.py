@@ -447,8 +447,8 @@ def run_eval(args) -> Dict[str, float]:
         p1_name = args.fighter if agent_port == 0 else args.opponent
         p2_name = args.opponent if agent_port == 0 else args.fighter
     else:
-        p1_type = "cpu"
-        p2_type = "cpu"
+        p1_type = "human" if agent_port == 0 else "cpu"
+        p2_type = "human" if agent_port == 1 else "cpu"
         p1_name = args.fighter if agent_port == 0 else args.opponent
         p2_name = args.opponent if agent_port == 0 else args.fighter
     extra_match: Dict[str, str] = {}
