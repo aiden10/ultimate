@@ -113,14 +113,14 @@ class PatientBot:
 
     def _choose_punish(self, abs_dx: float, *, oos: bool = False, ledge: bool = False) -> str:
         if ledge:
-            if abs_dx < 34.0:
-                return self._rng.choices(["grab", "usmash", "sideb"], weights=[0.40, 0.35, 0.25])[0]
-            return self._rng.choices(["fsmash", "sideb", "dash_atk"], weights=[0.40, 0.35, 0.25])[0]
-        if oos and abs_dx < 36.0:
-            return self._rng.choices(["grab", "usmash", "sideb", "dash_atk"], weights=[0.35, 0.35, 0.20, 0.10])[0]
-        if abs_dx < 48.0:
-            return self._rng.choices(["dash_atk", "sideb", "usmash", "grab"], weights=[0.35, 0.30, 0.20, 0.15])[0]
-        return self._rng.choices(["downb", "dash_atk", "sideb"], weights=[0.45, 0.35, 0.20])[0]
+            if abs_dx < 36.0:
+                return self._rng.choices(["sideb", "grab", "usmash"], weights=[0.55, 0.30, 0.15])[0]
+            return self._rng.choices(["sideb", "fsmash", "dash_atk"], weights=[0.60, 0.25, 0.15])[0]
+        if oos and abs_dx < 42.0:
+            return self._rng.choices(["sideb", "grab", "usmash"], weights=[0.55, 0.30, 0.15])[0]
+        if abs_dx < 52.0:
+            return self._rng.choices(["sideb", "grab", "dash_atk", "usmash"], weights=[0.55, 0.20, 0.15, 0.10])[0]
+        return self._rng.choices(["sideb", "downb", "dash_atk"], weights=[0.50, 0.35, 0.15])[0]
 
     def _step_punish(self, abs_dx: float, dir_to_opp: float) -> ControllerAction:
         mode = self._punish_mode
@@ -186,17 +186,20 @@ class PatientBot:
             self._wait_btn_release = True
         return act
 
-    def _step_sh_dair(self, opp_side: float) -> ControllerAction:
+    def _step_sh_dair(self, sp: Any, opp_side: float) -> ControllerAction:
         f = self._sh_dair_frames
         self._sh_dair_frames += 1
-        # Short-hop pulse (2 frames jump), then drift slightly toward edge & press Dair on frames 5..6.
+        # Short-hop pulse (2 frames jump), then drift toward edge & press Dair ONLY when airborne (avoid grounded D-Smash!).
         if f == 0:
             return self._act(BTN_JUMP, opp_side * 0.15, 0.0)
         if f in (1, 2, 3, 4):
             return self._act(0, opp_side * 0.20, 0.0)
-        if f == 5:
-            self._wait_btn_release = True
-            return self._act(BTN_ATTACK, 0.0, -1.0)
+        if f in (5, 6, 7, 8):
+            if not bool(sp.on_ground):
+                self._wait_btn_release = True
+                self._sh_dair_frames = 9
+                return self._act(BTN_ATTACK, 0.0, -1.0)
+            return self._act(0, opp_side * 0.20, 0.0)
         if f < 16:
             return self._act(0, -opp_side * 0.35, -0.5)
         self._sh_dair_frames = -1
@@ -217,7 +220,7 @@ class PatientBot:
 
         # Continue active short-hop Dair sequence if already started.
         if self._sh_dair_frames >= 0:
-            return self._step_sh_dair(opp_side)
+            return self._step_sh_dair(sp, opp_side)
 
         # Immediate punish on CLIFF_ATTACK recovery or shield on active CLIFF_ATTACK if shield is healthy.
         if self_sid == GUARD_DAMAGE_STATUS_ID:
@@ -244,7 +247,7 @@ class PatientBot:
             self._sh_dair_frames = 0
             self._ledge_trap_mode = "shield"
             self._ledge_trap_switch_frame = self._frames
-            return self._step_sh_dair(opp_side)
+            return self._step_sh_dair(sp, opp_side)
 
         # Hold shield facing offstage to reliably block CLIFF_ATTACK (120).
         self._shield_hold = max(self._shield_hold, 8)
@@ -332,10 +335,13 @@ class PatientBot:
             return self._start_punish(self._choose_punish(abs_dx, oos=False), abs_dx, dir_to_opp)
 
         # 6. Active Ledge-Trap Mode whenever opponent is offstage or in CLIFF_WAIT (118).
+        #    Keep running an already-started short-hop Dair sequence even once airborne!
+        if self._sh_dair_frames >= 0:
+            opp_side = 1.0 if float(op.x) >= 0.0 else -1.0
+            return self._step_sh_dair(sp, opp_side)
         if on_ground and (opp_offstage or opp_sid == CLIFF_WAIT_STATUS_ID or opp_sid == CLIFF_ATTACK_STATUS_ID):
             self._bait_frames = 0
             return self._step_ledge_trap(sp, op, bounds, abs_dx, dir_to_opp)
-        self._sh_dair_frames = -1
 
         # 6b. Anti-stall on Battlefield platforms: if opponent camps above us, jump & challenge.
         if on_ground and (float(op.y) - float(sp.y)) > 16.0 and abs_dx < 52.0 and (self._frames - self._last_jump_frame) > 22:
@@ -346,8 +352,11 @@ class PatientBot:
             self._wait_btn_release = True
             return self._act(BTN_ATTACK, 0.0, 1.0)
 
-        # 7. Shield when opponent dashes close (|dx| < 28) or triggers CLIFF_ATTACK (120).
-        if on_ground and abs_dx < 28.0 and (opp_sid in DASH_STATUS_IDS or abs_dx < 20.0):
+        # 7. Shield incoming aerials (status 54) or close dashes, setting up free sideb/grab OoS punish!
+        if on_ground and float(sp.shield_hp) >= 14.0 and (
+            ((not bool(op.on_ground)) and opp_sid == 54 and abs_dx < 68.0)
+            or (abs_dx < 28.0 and (opp_sid in DASH_STATUS_IDS or abs_dx < 20.0))
+        ):
             self._shield_hold = 10
             self._bait_frames = 0
             return self._act(BTN_GUARD, 0.0, 0.0)

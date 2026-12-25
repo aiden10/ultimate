@@ -178,11 +178,16 @@ class TestRolloutSplitAndPatientBotV2(unittest.TestCase):
         bot.reset(42)
         saw_jump = False
         saw_dair = False
+        jump_age = -1
         for _ in range(120):
-            a = bot.step(_make_state(_make_player(x=trap_x, facing=1), _make_player(x=edge_x + 2.0, status_id=118, on_ground=False)), self_port=0)
+            on_g = not (jump_age >= 3 and jump_age <= 14)
+            a = bot.step(_make_state(_make_player(x=trap_x, facing=1, on_ground=on_g), _make_player(x=edge_x + 2.0, status_id=118, on_ground=False)), self_port=0)
             if a.buttons & BTN_JUMP:
                 saw_jump = True
-            if (a.buttons & BTN_ATTACK) and a.sy < -0.5 if hasattr(a, "sy") else ((a.buttons & BTN_ATTACK) and a.stick_y < -0.5):
+                jump_age = 0
+            elif jump_age >= 0:
+                jump_age += 1
+            if (a.buttons & BTN_ATTACK) and a.stick_y < -0.5:
                 saw_dair = True
                 break
         self.assertTrue(saw_jump and saw_dair, f"Expected sh_dair sequence (saw_jump={saw_jump}, saw_dair={saw_dair})")
