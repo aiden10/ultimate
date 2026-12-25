@@ -241,6 +241,7 @@ def ppo_update(
     ent_coef_main: float = 0.0015,
     include_cstick_entropy: bool = False,
     mask_entropy_actionable: bool = False,
+    ledge_ent_btn_mult: float = 1.0,
     kl_coef: float = 0.04,
     target_kl: float = 0.05,
     grad_clip: float = 1.0,
@@ -351,7 +352,14 @@ def ppo_update(
                     return_split_entropy=True,
                     include_cstick_entropy=include_cstick_entropy,
                 )
-                ent_btn_loss = (ent_btn_t * ent_mask).sum() / ent_denom
+                if float(ledge_ent_btn_mult) != 1.0 and "self_status_id" in mb:
+                    is_ledge = (mb["self_status_id"] == 118).float()
+                    ent_btn_mask = ent_mask * (1.0 + (float(ledge_ent_btn_mult) - 1.0) * is_ledge)
+                    ent_btn_denom = torch.clamp(ent_btn_mask.sum(), min=1.0)
+                else:
+                    ent_btn_mask = ent_mask
+                    ent_btn_denom = ent_denom
+                ent_btn_loss = (ent_btn_t * ent_btn_mask).sum() / ent_btn_denom
                 ent_main_loss = (ent_main_t * ent_mask).sum() / ent_denom
             else:
                 new_logp, entropy, raw_val, h_act, _ = ac.evaluate_actions(
@@ -488,31 +496,48 @@ def _build_rollout_specs(
         rng.shuffle(specs)
         return specs
 
+    patient_frac = max(0.0, float(getattr(args, "patient_frac", 0.0)))
+    n_patient = min(n, int(round(n * patient_frac))) if patient_frac > 0.0 else 0
     sp_frac = curr.selfplay_fraction(float(args.selfplay_frac)) if (args.enable_selfplay and len(pool.entries) > 0) else 0.0
-    n_sp = int(round(n * sp_frac)) if sp_frac > 0.0 else 0
+    n_sp = min(n - n_patient, int(round(n * sp_frac))) if sp_frac > 0.0 else 0
     mixed_levels = [int(x.strip()) for x in str(getattr(args, "cpu_levels", "") or "").split(",") if x.strip()]
     specs: List[MatchSpec] = []
     cpu_slot = 0
     for i in range(n):
         use_sp = i < n_sp
-        opp_ckpt = pool.sample(latest_ckpt, rng) if use_sp else None
+        use_patient = (not use_sp) and (i < n_sp + n_patient)
         if use_sp:
+            opp_type = "selfplay"
+            opp_ckpt = pool.sample(latest_ckpt, rng)
+            opp_name = args.fighter
             lv = curr.cpu_level
-        elif mixed_levels:
-            lv = mixed_levels[cpu_slot % len(mixed_levels)]
-            cpu_slot += 1
+            t_min = int(getattr(args, "sp_time_minutes", args.time_minutes))
+        elif use_patient:
+            opp_type = "patient"
+            opp_ckpt = None
+            opp_name = args.fighter
+            lv = curr.cpu_level
+            t_min = int(getattr(args, "sp_time_minutes", args.time_minutes))
         else:
-            lv = curr.cpu_level
+            opp_type = "cpu"
+            opp_ckpt = None
+            opp_name = rng.choice(opponents)
+            if mixed_levels:
+                lv = mixed_levels[cpu_slot % len(mixed_levels)]
+                cpu_slot += 1
+            else:
+                lv = curr.cpu_level
+            t_min = int(args.time_minutes)
         specs.append(MatchSpec(
             worker_id=int(args.worker_base_id) + i,
             fighter=args.fighter,
-            opponent=rng.choice(opponents) if not use_sp else args.fighter,
+            opponent=opp_name,
             stage=rng.choice(stages),
-            opponent_type="selfplay" if use_sp else "cpu",
+            opponent_type=opp_type,
             opponent_ckpt=opp_ckpt,
             cpu_level=lv,
             stock=int(args.stock),
-            time_minutes=int(getattr(args, "sp_time_minutes", args.time_minutes)) if use_sp else int(args.time_minutes),
+            time_minutes=t_min,
             seed=int(args.seed_base) + update * 100 + i,
             agent_port=i % 2,
             reaction_delay_frames=int(args.delay),
@@ -619,6 +644,13 @@ def train_rl(args) -> None:
         offstage_ad_penalty=float(args.rew_offstage_ad),
         guard_block_bonus=float(args.rew_guard_block),
         max_guard_blocks_per_match=int(getattr(args, "max_guard_blocks", 12)),
+        whiff_smash_penalty=float(getattr(args, "rew_whiff_smash", 0.0)),
+        whiff_smash_penalty_2=float(getattr(args, "rew_whiff_smash_2", 0.0)),
+        whiff_smash_penalty_cap=float(getattr(args, "rew_whiff_smash_cap", 0.0)),
+        whiff_smash_window=int(getattr(args, "whiff_smash_window", 150)),
+        cliff_atk_penalty=float(getattr(args, "rew_cliff_atk", 0.0)),
+        cliff_atk_penalty_2=float(getattr(args, "rew_cliff_atk_2", 0.0)),
+        cliff_atk_penalty_cap=float(getattr(args, "rew_cliff_atk_cap", 0.0)),
         recovery_bonus=0.0,
         anti_stall_penalty_per_frame=float(args.rew_anti_stall),
         anti_stall_after_frames=int(args.anti_stall_after_frames),
@@ -824,6 +856,8 @@ def train_rl(args) -> None:
                             eval_sp_hist["sds"].append(float(st.get("sds", 0.0)))
                             exp_recent_wins.append(1.0 if st["won"] else 0.0)
                             exp_recent_sds.append(float(st.get("sds", 0.0)))
+                    elif ms.opponent_type == "patient":
+                        opp_key = "patient"
                     else:
                         curr.record_cpu(st.get("won"), int(st.get("sds", 0)))
                         lv_k = int(ms.cpu_level)
@@ -870,6 +904,7 @@ def train_rl(args) -> None:
             ent_coef_main=ent_coef_main,
             include_cstick_entropy=not freeze_cstick,
             mask_entropy_actionable=mask_ent_act,
+            ledge_ent_btn_mult=float(getattr(args, "ledge_ent_btn_mult", 1.0)),
             kl_coef=kl_coef,
             target_kl=float(args.target_kl),
             grad_clip=float(args.grad_clip),
@@ -907,6 +942,20 @@ def train_rl(args) -> None:
         avg_dealt = float(np.mean([s["dmg_dealt"] for s in ep_stats]))
         avg_taken = float(np.mean([s["dmg_taken"] for s in ep_stats]))
         avg_off_ad = float(np.mean([s["offstage_ad_per_min"] for s in ep_stats]))
+        avg_whiff = float(np.mean([s.get("whiff_smash_count", 0) for s in ep_stats]))
+        max_whiff_strk = int(max((s.get("max_whiff_streak", 0) for s in ep_stats), default=0))
+        tot_cw = sum(int(s.get("cliff_wait_exits", 0)) for s in ep_stats)
+        tot_cl = sum(int(s.get("cliff_climb_exits", 0)) for s in ep_stats)
+        tot_ca = sum(int(s.get("cliff_attack_exits", 0)) for s in ep_stats)
+        tot_ro = sum(int(s.get("cliff_roll_exits", 0)) for s in ep_stats)
+        tot_ju = sum(int(s.get("cliff_jump_exits", 0)) for s in ep_stats)
+        tot_dr = sum(int(s.get("cliff_drop_exits", 0)) for s in ep_stats)
+        cw_den = max(1, tot_cw)
+        cliff_climb_pct = 100.0 * tot_cl / cw_den
+        cliff_atk_pct = 100.0 * tot_ca / cw_den
+        cliff_roll_pct = 100.0 * tot_ro / cw_den
+        cliff_jump_pct = 100.0 * tot_ju / cw_den
+        cliff_drop_pct = 100.0 * tot_dr / cw_den
         avg_fps = float(np.mean([s["fps"] for s in ep_stats]))
         elapsed = time.monotonic() - t0
 
@@ -945,6 +994,13 @@ def train_rl(args) -> None:
             "dmg_taken": round(avg_taken, 1),
             "sds": round(avg_sd, 3),
             "off_ad_m": round(avg_off_ad, 3),
+            "whiff_smash": round(avg_whiff, 2),
+            "max_whiff_streak": max_whiff_strk,
+            "cliff_climb_pct": round(cliff_climb_pct, 1),
+            "cliff_atk_pct": round(cliff_atk_pct, 1),
+            "cliff_roll_pct": round(cliff_roll_pct, 1),
+            "cliff_jump_pct": round(cliff_jump_pct, 1),
+            "cliff_drop_pct": round(cliff_drop_pct, 1),
             "pg_loss": round(ppo_m["pg_loss"], 5),
             "vf_loss": round(ppo_m["vf_loss"], 5),
             "entropy": round(ppo_m["entropy"], 4),
@@ -970,7 +1026,9 @@ def train_rl(args) -> None:
         print(
             f"[rl] upd={upd:03d} lv={curr.cpu_level} {'VF' if value_only else 'RL'} "
             f"win={wr:.1%} rew={avg_rew:+.2f} dmg={avg_dealt:.0f}/{avg_taken:.0f} "
-            f"sd={avg_sd:.2f} off_ad={avg_off_ad:.2f} vf={ppo_m['vf_loss']:.3f} "
+            f"sd={avg_sd:.2f} off_ad={avg_off_ad:.2f} whf={avg_whiff:.1f}(s{max_whiff_strk}) "
+            f"cl/ca/ro/ju/dr={cliff_climb_pct:.0f}/{cliff_atk_pct:.0f}/{cliff_roll_pct:.0f}/{cliff_jump_pct:.0f}/{cliff_drop_pct:.0f}% "
+            f"vf={ppo_m['vf_loss']:.3f} "
             f"{ent_str} kl={ppo_m['bc_kl']:.4f} fps={avg_fps:.0f} ({elapsed:.1f}s)",
             flush=True,
         )
@@ -1086,6 +1144,14 @@ def train_rl(args) -> None:
                 "atk_air_pct": round(float(ov["atk_air_pct"]), 4),
                 "spec_lw_pct": round(float(ov["spec_lw_pct"]), 4),
                 "s3_pct": round(float(ov["s3_pct"]), 4),
+                "whiff_smash": round(float(ov.get("whiff_smash_count", 0.0)), 2),
+                "max_whiff_streak": int(ov.get("max_whiff_streak", 0)),
+                "cliff_wait_exits": int(ov.get("cliff_wait_exits", 0)),
+                "cliff_climb_pct": round(float(ov.get("cliff_climb_pct", 0.0)), 2),
+                "cliff_attack_pct": round(float(ov.get("cliff_attack_pct", 0.0)), 2),
+                "cliff_roll_pct": round(float(ov.get("cliff_roll_pct", 0.0)), 2),
+                "cliff_jump_pct": round(float(ov.get("cliff_jump_pct", 0.0)), 2),
+                "cliff_drop_pct": round(float(ov.get("cliff_drop_pct", 0.0)), 2),
                 "fd_win": round(float(by_stg.get("end", {}).get("win", 0.0)), 4),
                 "bf_win": round(float(by_stg.get("battle_field", {}).get("win", 0.0)), 4),
                 "elapsed_s": round(float(eval_out["elapsed_s"]), 1),
@@ -1120,6 +1186,10 @@ def train_rl(args) -> None:
                 f"off_ad={eval_summary['off_ad_m']:.2f} on_ad={eval_summary['on_ad_m']:.2f} "
                 f"grd={eval_summary['guard_pct']:.2f}% air={eval_summary['atk_air_pct']:.2f}% "
                 f"sp_lw={eval_summary['spec_lw_pct']:.2f}% s3={eval_summary['s3_pct']:.2f}% "
+                f"whf={eval_summary['whiff_smash']:.1f}(s{eval_summary['max_whiff_streak']}) "
+                f"ledge={eval_summary['cliff_climb_pct']:.0f}/{eval_summary['cliff_attack_pct']:.0f}/"
+                f"{eval_summary['cliff_roll_pct']:.0f}/{eval_summary['cliff_jump_pct']:.0f}/"
+                f"{eval_summary['cliff_drop_pct']:.0f}% "
                 f"score={ev_score:.3f}{' [BEST]' if is_new_best else ''} "
                 f"({eval_summary['elapsed_s']:.1f}s)",
                 flush=True,
@@ -1248,6 +1318,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--run-tag", default="", help="optional tag prefix for PFSP snapshot filenames")
     ap.add_argument("--enable-selfplay", action="store_true")
     ap.add_argument("--selfplay-frac", type=float, default=0.25)
+    ap.add_argument("--patient-frac", type=float, default=0.0, help="fraction of rollout slots assigned to scripted patient_bot")
     ap.add_argument("--max-pool-size", type=int, default=12)
     ap.add_argument("--snapshot-every", type=int, default=15)
     ap.add_argument("--latest-self-prob", type=float, default=0.25)
@@ -1266,6 +1337,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ent-coef", type=float, default=0.003)
     ap.add_argument("--adaptive-entropy", action="store_true", help="use split adaptive entropy controllers for btn and main_stick")
     ap.add_argument("--mask-entropy-actionable", action="store_true", help="mask entropy loss & tracker to actionable frames (no hitlag/hitstun/shieldstun)")
+    ap.add_argument("--ledge-ent-btn-mult", type=float, default=1.0, help="multiplier for ent_btn weight on CLIFF_WAIT (status 118)")
     ap.add_argument("--target-ent-btn", type=float, default=0.16)
     ap.add_argument("--target-ent-main", type=float, default=0.34)
     ap.add_argument("--ent-btn-init", type=float, default=0.004)
@@ -1317,6 +1389,20 @@ def build_parser() -> argparse.ArgumentParser:
                     help="small CPU-only bonus on entering GUARD_DAMAGE (status 30), e.g. 0.02")
     ap.add_argument("--max-guard-blocks", type=int, default=12,
                     help="cap CPU guard_block_bonus procs per match")
+    ap.add_argument("--rew-whiff-smash", type=float, default=0.0,
+                    help="streak-1 penalty on completely whiffed smash attack (e.g. -0.03)")
+    ap.add_argument("--rew-whiff-smash-2", type=float, default=0.0,
+                    help="streak-2 penalty on consecutive whiffed smash within window (e.g. -0.10)")
+    ap.add_argument("--rew-whiff-smash-cap", type=float, default=0.0,
+                    help="streak>=3 penalty on consecutive whiffed smash within window (e.g. -0.20)")
+    ap.add_argument("--whiff-smash-window", type=int, default=150,
+                    help="frames between whiffed smashes to increment consecutive streak")
+    ap.add_argument("--rew-cliff-atk", type=float, default=0.0,
+                    help="streak-1 penalty on CLIFF_WAIT (118) -> CLIFF_ATTACK (120) transition")
+    ap.add_argument("--rew-cliff-atk-2", type=float, default=0.0,
+                    help="streak-2 penalty on consecutive CLIFF_ATTACK")
+    ap.add_argument("--rew-cliff-atk-cap", type=float, default=0.0,
+                    help="streak>=3 penalty on consecutive CLIFF_ATTACK")
     ap.add_argument("--rew-anti-stall", type=float, default=-0.0002)
     ap.add_argument("--anti-stall-after-frames", type=int, default=300)
     ap.add_argument("--seed", type=int, default=42)

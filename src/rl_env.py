@@ -43,11 +43,14 @@ from .encoding import (  # noqa: E402
 )
 from .eval_live import LiveUltimateAgent, make_split_obs_state  # noqa: E402
 from .model import UltimateBCModel, load_bc_checkpoint  # noqa: E402
+from .patient_bot import CLIFF_ATTACK_STATUS_ID, CLIFF_WAIT_STATUS_ID, PatientBot  # noqa: E402
 from .rl_model import (  # noqa: E402
     UltimateActorCritic,
     forward_bc_reference_logits,
     load_rl_checkpoint,
 )
+
+SMASH_STATUS_IDS = frozenset({45, 46, 47, 48, 49, 50, 51, 52, 53})
 
 
 @dataclass
@@ -67,6 +70,13 @@ class RewardConfig:
     offstage_ad_penalty: float = -0.25
     guard_block_bonus: float = 0.0  # small CPU-only GUARD_DAMAGE entry bonus (e.g. 0.02); disabled in self-play
     max_guard_blocks_per_match: int = 12
+    whiff_smash_penalty: float = 0.0
+    whiff_smash_penalty_2: float = 0.0
+    whiff_smash_penalty_cap: float = 0.0
+    whiff_smash_window: int = 150
+    cliff_atk_penalty: float = 0.0
+    cliff_atk_penalty_2: float = 0.0
+    cliff_atk_penalty_cap: float = 0.0
     recovery_bonus: float = 0.0  # KEEP 0.0! Positive values cause ledge-farming reward hacking.
     anti_stall_penalty_per_frame: float = -0.0002
     anti_stall_after_frames: int = 300
@@ -112,12 +122,28 @@ class RewardTracker:
         self._init = False
         self._prev_self_pct = 0.0
         self._prev_opp_pct = 0.0
+        self._prev_opp_shield = 50.0
         self._prev_self_stk = 0
         self._prev_opp_stk = 0
         self._prev_self_status = -1
         self._prev_self_y = 0.0
         self._frames_since_dmg = 0
         self._last_dmg_taken_age = 10**9
+        self._in_smash = False
+        self._smash_opp_dmg = 0.0
+        self._smash_shd_hit = False
+        self._smash_opp_ko = False
+        self._consec_whiff_smash = 0
+        self._last_whiff_end_frame = -10**9
+        self.whiff_smash_count = 0
+        self.max_whiff_streak = 0
+        self._consec_cliff_atk = 0
+        self.cliff_wait_exits = 0
+        self.cliff_climb_exits = 0
+        self.cliff_attack_exits = 0
+        self.cliff_roll_exits = 0
+        self.cliff_jump_exits = 0
+        self.cliff_drop_exits = 0
         self.dmg_dealt = 0.0
         self.dmg_taken = 0.0
         self.sds = 0
@@ -138,10 +164,12 @@ class RewardTracker:
             self._init = True
             self._prev_self_pct = float(sp.percent)
             self._prev_opp_pct = float(op.percent)
+            self._prev_opp_shield = float(op.shield_hp)
             self._prev_self_stk = int(sp.stocks)
             self._prev_opp_stk = int(op.stocks)
             self._prev_self_status = int(sp.status_id)
             self._prev_self_y = float(sp.y)
+            self._in_smash = int(sp.status_id) in SMASH_STATUS_IDS
             self.in_game_frames = 1
             if int(sp.ctrl.buttons) != 0:
                 self.btn_press_frames += 1
@@ -217,11 +245,89 @@ class RewardTracker:
                 r += self.cfg.guard_block_bonus
                 self.guard_blocks += 1
 
+        # Full ledge exit tracking (CLIFF_WAIT=118 -> 119 climb / 120 attack / 121 roll / 122-123 jump / other drop)
+        # + escalating CLIFF_ATTACK penalty.
+        cur_sid = int(sp.status_id)
+        if self._prev_self_status == CLIFF_WAIT_STATUS_ID and cur_sid != CLIFF_WAIT_STATUS_ID:
+            self.cliff_wait_exits += 1
+            if cur_sid == 119:
+                self.cliff_climb_exits += 1
+                self._consec_cliff_atk = 0
+            elif cur_sid == CLIFF_ATTACK_STATUS_ID:
+                self.cliff_attack_exits += 1
+                self._consec_cliff_atk += 1
+                ca1 = float(self.cfg.cliff_atk_penalty)
+                if ca1 != 0.0:
+                    ca2 = float(self.cfg.cliff_atk_penalty_2) if float(self.cfg.cliff_atk_penalty_2) != 0.0 else ca1
+                    cacap = float(self.cfg.cliff_atk_penalty_cap) if float(self.cfg.cliff_atk_penalty_cap) != 0.0 else ca2
+                    if self._consec_cliff_atk == 1:
+                        r += ca1
+                    elif self._consec_cliff_atk == 2:
+                        r += ca2
+                    else:
+                        r += cacap
+            elif cur_sid == 121:
+                self.cliff_roll_exits += 1
+                self._consec_cliff_atk = 0
+            elif cur_sid in (122, 123):
+                self.cliff_jump_exits += 1
+                self._consec_cliff_atk = 0
+            else:
+                self.cliff_drop_exits += 1
+
+        # Escalating whiffed-smash tracking & penalty.
+        cur_opp_shd = float(op.shield_hp)
+        in_smash_now = cur_sid in SMASH_STATUS_IDS
+        if self._in_smash or in_smash_now:
+            if d_opp > 0.0 and int(op.stocks) == self._prev_opp_stk:
+                self._smash_opp_dmg += d_opp
+            if int(op.stocks) < self._prev_opp_stk:
+                self._smash_opp_ko = True
+            d_shd_drop = self._prev_opp_shield - cur_opp_shd
+            if int(op.status_id) == GUARD_DAMAGE_STATUS_ID or d_shd_drop > 1.5:
+                self._smash_shd_hit = True
+        if self._in_smash and not in_smash_now:
+            smash_connected = (
+                self._smash_opp_dmg > 0.5
+                or self._smash_shd_hit
+                or self._smash_opp_ko
+            )
+            if smash_connected:
+                self._consec_whiff_smash = 0
+            else:
+                if (self.in_game_frames - self._last_whiff_end_frame) <= int(self.cfg.whiff_smash_window):
+                    self._consec_whiff_smash += 1
+                else:
+                    self._consec_whiff_smash = 1
+                self._last_whiff_end_frame = self.in_game_frames
+                self.whiff_smash_count += 1
+                if self._consec_whiff_smash > self.max_whiff_streak:
+                    self.max_whiff_streak = self._consec_whiff_smash
+                p1 = float(self.cfg.whiff_smash_penalty)
+                if p1 != 0.0:
+                    p2 = float(self.cfg.whiff_smash_penalty_2) if float(self.cfg.whiff_smash_penalty_2) != 0.0 else p1
+                    pcap = float(self.cfg.whiff_smash_penalty_cap) if float(self.cfg.whiff_smash_penalty_cap) != 0.0 else p2
+                    if self._consec_whiff_smash == 1:
+                        r += p1
+                    elif self._consec_whiff_smash == 2:
+                        r += p2
+                    else:
+                        r += pcap
+            self._smash_opp_dmg = 0.0
+            self._smash_shd_hit = False
+            self._smash_opp_ko = False
+        elif not self._in_smash and in_smash_now:
+            self._smash_opp_dmg = 0.0
+            self._smash_shd_hit = False
+            self._smash_opp_ko = False
+        self._in_smash = in_smash_now
+
         self._prev_self_pct = float(sp.percent)
         self._prev_opp_pct = float(op.percent)
+        self._prev_opp_shield = cur_opp_shd
         self._prev_self_stk = int(sp.stocks)
         self._prev_opp_stk = int(op.stocks)
-        self._prev_self_status = int(sp.status_id)
+        self._prev_self_status = cur_sid
         self._prev_self_y = float(sp.y)
         self.total_reward += r
         return r
@@ -248,6 +354,19 @@ class RewardTracker:
             "offstage_ad_per_min": round(self.offstage_ad / minutes, 3),
             "onstage_ad_per_min": round(self.onstage_ad / minutes, 3),
             "guard_blocks": self.guard_blocks,
+            "whiff_smash_count": self.whiff_smash_count,
+            "max_whiff_streak": self.max_whiff_streak,
+            "cliff_wait_exits": self.cliff_wait_exits,
+            "cliff_climb_exits": self.cliff_climb_exits,
+            "cliff_attack_exits": self.cliff_attack_exits,
+            "cliff_roll_exits": self.cliff_roll_exits,
+            "cliff_jump_exits": self.cliff_jump_exits,
+            "cliff_drop_exits": self.cliff_drop_exits,
+            "cliff_climb_pct": round(100.0 * self.cliff_climb_exits / max(1, self.cliff_wait_exits), 2),
+            "cliff_attack_pct": round(100.0 * self.cliff_attack_exits / max(1, self.cliff_wait_exits), 2),
+            "cliff_roll_pct": round(100.0 * self.cliff_roll_exits / max(1, self.cliff_wait_exits), 2),
+            "cliff_jump_pct": round(100.0 * self.cliff_jump_exits / max(1, self.cliff_wait_exits), 2),
+            "cliff_drop_pct": round(100.0 * self.cliff_drop_exits / max(1, self.cliff_wait_exits), 2),
             "btn_press_rate": round(self.btn_press_frames / max(1, self.in_game_frames), 4),
             "reward": round(self.total_reward, 4),
         }
@@ -308,6 +427,11 @@ def compute_gae_and_chunk(
             arr = np.zeros((L,), dtype=np.int64)
             arr[:take] = episode[k][s:e]
             ch[k] = torch.from_numpy(arr)
+
+        if "self_status_id" in episode:
+            ssid_arr = np.full((L,), -1, dtype=np.int64)
+            ssid_arr[:take] = episode["self_status_id"][s:e]
+            ch["self_status_id"] = torch.from_numpy(ssid_arr)
 
         for k in ("act_btn", "act_main", "act_cstick"):
             arr = np.zeros((L,), dtype=np.int64)
@@ -443,6 +567,7 @@ def collect_episode_worker(
     is_cpu_opp = match_spec.opponent_type == "cpu"
 
     opp_agent: Optional[LiveUltimateAgent] = None
+    patient_bot: Optional[PatientBot] = None
     opp_ort = None
     opp_ort_hx = None
     opp_delay_q: Deque[GameState] = collections.deque()
@@ -453,7 +578,13 @@ def collect_episode_worker(
     opp_port = 1 - int(match_spec.agent_port)
     p1_type = "cpu"
     p2_type = "cpu"
-    if match_spec.opponent_type == "selfplay":
+    if match_spec.opponent_type == "patient":
+        patient_bot = PatientBot(seed=int(match_spec.seed) * 13 + 5)
+        if opp_port == 0:
+            p1_type = "human"
+        else:
+            p2_type = "human"
+    elif match_spec.opponent_type == "selfplay":
         if not match_spec.opponent_ckpt:
             raise ValueError("selfplay opponent requires opponent_ckpt")
         if opp_onnx_path and Path(opp_onnx_path).is_file():
@@ -514,6 +645,7 @@ def collect_episode_worker(
 
     buf_cont: List[np.ndarray] = []
     buf_ss: List[int] = []
+    buf_ssid: List[int] = []
     buf_os: List[int] = []
     buf_sm: List[int] = []
     buf_om: List[int] = []
@@ -602,6 +734,7 @@ def collect_episode_worker(
 
             buf_cont.append(enc["cont"])
             buf_ss.append(enc["self_status"])
+            buf_ssid.append(int(obs_state.players[match_spec.agent_port].status_id))
             buf_os.append(enc["opp_status"])
             buf_sm.append(enc["self_motion"])
             buf_om.append(enc["opp_motion"])
@@ -670,6 +803,8 @@ def collect_episode_worker(
             o_act = opp_agent.step(st, self_port=opp_port)
             if o_act is not None:
                 ctrl.set(opp_port, o_act)
+        elif patient_bot is not None:
+            ctrl.set(opp_port, patient_bot.step(st, self_port=opp_port))
         return ctrl
 
     console = Console(
@@ -751,6 +886,7 @@ def collect_episode_worker(
     ep: Dict[str, np.ndarray] = {
         "cont": np.asarray(buf_cont, dtype=np.float32),
         "self_status": np.asarray(buf_ss, dtype=np.int64),
+        "self_status_id": np.asarray(buf_ssid, dtype=np.int64),
         "opp_status": np.asarray(buf_os, dtype=np.int64),
         "self_motion": np.asarray(buf_sm, dtype=np.int64),
         "opp_motion": np.asarray(buf_om, dtype=np.int64),

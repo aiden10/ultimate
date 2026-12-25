@@ -191,18 +191,37 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
     spec_lw_frames = 0
     s3_frames = 0
     s4_frames = 0
+    cliff_wait_exits = 0
+    cliff_climb_exits = 0
+    cliff_attack_exits = 0
+    cliff_roll_exits = 0
+    cliff_jump_exits = 0
+    cliff_drop_exits = 0
+    smash_ids = {45, 46, 47, 48, 49, 50, 51, 52, 53}
+    in_smash = False
+    smash_opp_dmg = 0.0
+    smash_shd_hit = False
+    smash_opp_ko = False
+    consec_whiff = 0
+    last_whiff_i = -10**9
+    whiff_smash_count = 0
+    max_whiff_streak = 0
     last_dmg_frame = -10**9
     prev_self_st = -1
     prev_self_stk = int(ig[0].players[agent_port].stocks)
+    prev_opp_stk = int(ig[0].players[opp_port].stocks)
     prev_self_pct = float(ig[0].players[agent_port].percent)
     prev_opp_pct = float(ig[0].players[opp_port].percent)
+    prev_opp_shd = float(ig[0].players[opp_port].shield_hp)
 
     for i, s in enumerate(ig):
         sp = s.players[agent_port]
         op = s.players[opp_port]
         d_opp = float(op.percent) - prev_opp_pct
         d_self = float(sp.percent) - prev_self_pct
-        if d_opp > 0.1:
+        cur_opp_stk = int(op.stocks)
+        cur_opp_shd = float(op.shield_hp)
+        if d_opp > 0.1 and cur_opp_stk == prev_opp_stk:
             dmg_dealt += d_opp
         if d_self > 0.1:
             dmg_taken += d_self
@@ -221,6 +240,45 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
         elif sid == 48:
             s4_frames += 1
 
+        if prev_self_st == 118 and sid != 118:
+            cliff_wait_exits += 1
+            if sid == 119:
+                cliff_climb_exits += 1
+            elif sid == 120:
+                cliff_attack_exits += 1
+            elif sid == 121:
+                cliff_roll_exits += 1
+            elif sid in (122, 123):
+                cliff_jump_exits += 1
+            else:
+                cliff_drop_exits += 1
+
+        in_smash_now = sid in smash_ids
+        if in_smash or in_smash_now:
+            if d_opp > 0.0 and cur_opp_stk == prev_opp_stk:
+                smash_opp_dmg += d_opp
+            if cur_opp_stk < prev_opp_stk:
+                smash_opp_ko = True
+            if int(op.status_id) == 30 or (prev_opp_shd - cur_opp_shd) > 1.5:
+                smash_shd_hit = True
+        if in_smash and not in_smash_now:
+            if smash_opp_dmg > 0.5 or smash_shd_hit or smash_opp_ko:
+                consec_whiff = 0
+            else:
+                consec_whiff = (consec_whiff + 1) if (i - last_whiff_i) <= 150 else 1
+                last_whiff_i = i
+                whiff_smash_count += 1
+                if consec_whiff > max_whiff_streak:
+                    max_whiff_streak = consec_whiff
+            smash_opp_dmg = 0.0
+            smash_shd_hit = False
+            smash_opp_ko = False
+        elif not in_smash and in_smash_now:
+            smash_opp_dmg = 0.0
+            smash_shd_hit = False
+            smash_opp_ko = False
+        in_smash = in_smash_now
+
         offstage = compute_is_offstage(sp, s.stage_id)
         if int(sp.status_id) == ESCAPE_AIR_STATUS_ID and prev_self_st != ESCAPE_AIR_STATUS_ID:
             if offstage:
@@ -231,10 +289,12 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
         if int(sp.stocks) < prev_self_stk:
             if (i - last_dmg_frame) > 180 or prev_self_pct < 60.0:
                 sds += 1
-        prev_self_st = int(sp.status_id)
+        prev_self_st = sid
         prev_self_stk = int(sp.stocks)
+        prev_opp_stk = cur_opp_stk
         prev_self_pct = float(sp.percent)
         prev_opp_pct = float(op.percent)
+        prev_opp_shd = cur_opp_shd
 
     minutes = max(1e-6, len(ig) / 3600.0)
     last = ig[-1]
@@ -292,6 +352,19 @@ def _compute_match_stats(states: List[GameState], agent_port: int) -> Dict[str, 
         "spec_lw_pct": 100.0 * spec_lw_frames / max(1, len(ig)),
         "s3_pct": 100.0 * s3_frames / max(1, len(ig)),
         "s4_pct": 100.0 * s4_frames / max(1, len(ig)),
+        "whiff_smash_count": float(whiff_smash_count),
+        "max_whiff_streak": float(max_whiff_streak),
+        "cliff_wait_exits": float(cliff_wait_exits),
+        "cliff_climb_exits": float(cliff_climb_exits),
+        "cliff_attack_exits": float(cliff_attack_exits),
+        "cliff_roll_exits": float(cliff_roll_exits),
+        "cliff_jump_exits": float(cliff_jump_exits),
+        "cliff_drop_exits": float(cliff_drop_exits),
+        "cliff_climb_pct": 100.0 * cliff_climb_exits / max(1, cliff_wait_exits),
+        "cliff_attack_pct": 100.0 * cliff_attack_exits / max(1, cliff_wait_exits),
+        "cliff_roll_pct": 100.0 * cliff_roll_exits / max(1, cliff_wait_exits),
+        "cliff_jump_pct": 100.0 * cliff_jump_exits / max(1, cliff_wait_exits),
+        "cliff_drop_pct": 100.0 * cliff_drop_exits / max(1, cliff_wait_exits),
     }
 
 

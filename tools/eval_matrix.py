@@ -31,9 +31,15 @@ def _eval_one(task: Dict[str, Any]) -> Dict[str, Any]:
     onnx_path = task.get("onnx_path")
     use_onnx = bool(onnx_path and Path(onnx_path).is_file())
     agent_port = int(task["agent_port"])
+    opp_port = 1 - agent_port
+    opp_type = str(task.get("opponent_type", "cpu"))
     self_delay = int(task["delay"] if task.get("self_delay") is None else task["self_delay"])
     opp_delay = int(task["delay"] if task.get("opp_delay") is None else task["opp_delay"])
     temp = float(task["temperature"])
+    patient_bot = None
+    if opp_type == "patient":
+        from src.patient_bot import PatientBot
+        patient_bot = PatientBot(seed=int(task["seed"]) * 13 + 5)
 
     if use_onnx:
         import collections
@@ -79,10 +85,11 @@ def _eval_one(task: Dict[str, Any]) -> Dict[str, Any]:
 
     p1_name = task["fighter"] if agent_port == 0 else task["opponent"]
     p2_name = task["opponent"] if agent_port == 0 else task["fighter"]
+    opp_slot_type = "human" if opp_type == "patient" else "cpu"
     line = build_debug_match(
         p1_name, p2_name,
-        p1_type="human" if agent_port == 0 else "cpu",
-        p2_type="human" if agent_port == 1 else "cpu",
+        p1_type="human" if agent_port == 0 else opp_slot_type,
+        p2_type="human" if agent_port == 1 else opp_slot_type,
         cpu=int(task["cpu_level"]),
         stage=task["stage"], stock=int(task["stock"]), time_minutes=int(task.get("time_minutes", 5)),
         items="off", hazards="off",
@@ -99,6 +106,8 @@ def _eval_one(task: Dict[str, Any]) -> Dict[str, Any]:
                 return None
             c = Controller()
             c.set(agent_port, act)
+            if patient_bot is not None and int(st.match_state) == int(MatchState.IN_GAME):
+                c.set(opp_port, patient_bot.step(st, self_port=opp_port))
             return c
         if int(st.match_state) != int(MatchState.IN_GAME):
             if ort_pol is not None:
@@ -142,6 +151,8 @@ def _eval_one(task: Dict[str, Any]) -> Dict[str, Any]:
             mode=int(ControlMode.OVERRIDE),
             buttons=btn_mask, stick_x=sx, stick_y=sy, cstick_x=cx, cstick_y=cy,
         ))
+        if patient_bot is not None:
+            c.set(opp_port, patient_bot.step(st, self_port=opp_port))
         return c
 
     console = Console(
@@ -177,6 +188,7 @@ def run_eval_matrix(
     fighter: str = "ganon",
     opponents: Optional[List[str]] = None,
     stages: Optional[List[str]] = None,
+    opponent_type: str = "cpu",
     cpu_level: int = 9,
     repeats: int = 10,
     stock: int = 3,
@@ -203,6 +215,7 @@ def run_eval_matrix(
                     "onnx_path": str(onnx_path) if onnx_path else None,
                     "fighter": fighter,
                     "opponent": opp,
+                    "opponent_type": opponent_type,
                     "stage": stg,
                     "cpu_level": int(cpu_level),
                     "stock": int(stock),
@@ -266,6 +279,19 @@ def run_eval_matrix(
             "spec_lw_pct": float(np.mean([x.get("spec_lw_pct", 0.0) for x in rs])),
             "s3_pct": float(np.mean([x.get("s3_pct", 0.0) for x in rs])),
             "s4_pct": float(np.mean([x.get("s4_pct", 0.0) for x in rs])),
+            "whiff_smash_count": float(np.mean([x.get("whiff_smash_count", 0.0) for x in rs])),
+            "max_whiff_streak": int(max((x.get("max_whiff_streak", 0) for x in rs), default=0)),
+            "cliff_wait_exits": int(sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_climb_exits": int(sum(x.get("cliff_climb_exits", 0) for x in rs)),
+            "cliff_attack_exits": int(sum(x.get("cliff_attack_exits", 0) for x in rs)),
+            "cliff_roll_exits": int(sum(x.get("cliff_roll_exits", 0) for x in rs)),
+            "cliff_jump_exits": int(sum(x.get("cliff_jump_exits", 0) for x in rs)),
+            "cliff_drop_exits": int(sum(x.get("cliff_drop_exits", 0) for x in rs)),
+            "cliff_climb_pct": 100.0 * sum(x.get("cliff_climb_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_attack_pct": 100.0 * sum(x.get("cliff_attack_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_roll_pct": 100.0 * sum(x.get("cliff_roll_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_jump_pct": 100.0 * sum(x.get("cliff_jump_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_drop_pct": 100.0 * sum(x.get("cliff_drop_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
         }
 
     overall = _agg(results)
@@ -294,6 +320,7 @@ def main(argv=None) -> int:
     ap.add_argument("--onnx-path", default=None, help="optional ONNX sidecar for faster eval inference")
     ap.add_argument("--fighter", default="ganon")
     ap.add_argument("--opponents", default="ganon,captain,lucina,roy,ike")
+    ap.add_argument("--opponent-type", default="cpu", choices=("cpu", "patient"))
     ap.add_argument("--stages", default="end,battle_field")
     ap.add_argument("--cpu-level", type=int, default=7)
     ap.add_argument("--repeats", type=int, default=1)
@@ -316,6 +343,7 @@ def main(argv=None) -> int:
         onnx_path=args.onnx_path,
         fighter=args.fighter,
         opponents=opps,
+        opponent_type=args.opponent_type,
         stages=stages,
         cpu_level=int(args.cpu_level),
         repeats=int(args.repeats),
@@ -340,7 +368,10 @@ def main(argv=None) -> int:
     print(f"  win={overall['win']:.1%} dmg={overall['dmg_dealt']:.1f}/{overall['dmg_taken']:.1f} ({overall['ratio']:.2f}x) "
           f"sd={overall['sds']:.2f} off_ad={overall['off_ad_m']:.2f} on_ad={overall['on_ad_m']:.2f} btn={overall['btn_rate']:.3f} "
           f"grd={overall['guard_pct']:.2f}% air={overall['atk_air_pct']:.2f}% sp_lw={overall['spec_lw_pct']:.2f}% "
-          f"s3={overall['s3_pct']:.2f}% s4={overall['s4_pct']:.2f}%")
+          f"s3={overall['s3_pct']:.2f}% s4={overall['s4_pct']:.2f}% "
+          f"whf={overall['whiff_smash_count']:.1f}(s{overall['max_whiff_streak']}) "
+          f"ledge={overall['cliff_climb_pct']:.0f}/{overall['cliff_attack_pct']:.0f}/"
+          f"{overall['cliff_roll_pct']:.0f}/{overall['cliff_jump_pct']:.0f}/{overall['cliff_drop_pct']:.0f}%")
     print("[matrix] BY OPPONENT:")
     for k, a in by_opp.items():
         print(f"  {k:>7}: n={a['n']} win={a['win']:.1%} dmg={a['dmg_dealt']:.1f}/{a['dmg_taken']:.1f} ({a['ratio']:.2f}x) sd={a['sds']:.2f} off_ad={a['off_ad_m']:.2f}")

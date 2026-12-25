@@ -220,6 +220,19 @@ def main(argv=None) -> int:
             "atk_air_pct": float(np.mean([x.get("atk_air_pct", 0.0) for x in rs])),
             "spec_lw_pct": float(np.mean([x.get("spec_lw_pct", 0.0) for x in rs])),
             "s3_pct": float(np.mean([x.get("s3_pct", 0.0) for x in rs])),
+            "whiff_smash_count": float(np.mean([x.get("whiff_smash_count", 0.0) for x in rs])),
+            "max_whiff_streak": int(max((x.get("max_whiff_streak", 0) for x in rs), default=0)),
+            "cliff_wait_exits": int(sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_climb_exits": int(sum(x.get("cliff_climb_exits", 0) for x in rs)),
+            "cliff_attack_exits": int(sum(x.get("cliff_attack_exits", 0) for x in rs)),
+            "cliff_roll_exits": int(sum(x.get("cliff_roll_exits", 0) for x in rs)),
+            "cliff_jump_exits": int(sum(x.get("cliff_jump_exits", 0) for x in rs)),
+            "cliff_drop_exits": int(sum(x.get("cliff_drop_exits", 0) for x in rs)),
+            "cliff_climb_pct": 100.0 * sum(x.get("cliff_climb_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_attack_pct": 100.0 * sum(x.get("cliff_attack_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_roll_pct": 100.0 * sum(x.get("cliff_roll_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_jump_pct": 100.0 * sum(x.get("cliff_jump_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
+            "cliff_drop_pct": 100.0 * sum(x.get("cliff_drop_exits", 0) for x in rs) / max(1, sum(x.get("cliff_wait_exits", 0) for x in rs)),
         }
 
     overall = _agg(results)
@@ -227,7 +240,10 @@ def main(argv=None) -> int:
     print(f"\n[h2h] OVERALL ({overall['n']} matches in {time.monotonic()-t0:.1f}s): "
           f"win={overall['win']:.1%} dmg={overall['dmg_dealt']:.1f}/{overall['dmg_taken']:.1f} ({overall['ratio']:.2f}x) "
           f"sd={overall['sds']:.2f} off_ad={overall['off_ad_m']:.2f} grd={overall['guard_pct']:.2f}% "
-          f"air={overall['atk_air_pct']:.2f}% sp_lw={overall['spec_lw_pct']:.2f}% s3={overall['s3_pct']:.2f}%")
+          f"air={overall['atk_air_pct']:.2f}% sp_lw={overall['spec_lw_pct']:.2f}% s3={overall['s3_pct']:.2f}% "
+          f"whf={overall['whiff_smash_count']:.1f}(s{overall['max_whiff_streak']}) "
+          f"ledge={overall['cliff_climb_pct']:.0f}/{overall['cliff_attack_pct']:.0f}/"
+          f"{overall['cliff_roll_pct']:.0f}/{overall['cliff_jump_pct']:.0f}/{overall['cliff_drop_pct']:.0f}%")
     for k, a in by_stage.items():
         print(f"  {k:>12}: n={a['n']} win={a['win']:.1%} dmg={a['dmg_dealt']:.1f}/{a['dmg_taken']:.1f} ({a['ratio']:.2f}x) sd={a['sds']:.2f}")
 
