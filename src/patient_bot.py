@@ -113,14 +113,14 @@ class PatientBot:
 
     def _choose_punish(self, abs_dx: float, *, oos: bool = False, ledge: bool = False) -> str:
         if ledge:
-            if abs_dx < 30.0:
-                return self._rng.choices(["grab", "usmash", "fsmash"], weights=[0.40, 0.30, 0.30])[0]
-            return self._rng.choices(["fsmash", "usmash", "grab"], weights=[0.50, 0.25, 0.25])[0]
-        if oos and abs_dx < 32.0:
-            return self._rng.choices(["grab", "usmash", "fsmash", "dash_atk"], weights=[0.40, 0.30, 0.20, 0.10])[0]
-        if abs_dx < 45.0:
-            return self._rng.choices(["fsmash", "dash_atk", "usmash", "grab"], weights=[0.45, 0.25, 0.15, 0.15])[0]
-        return self._rng.choices(["fsmash", "downb", "dash_atk"], weights=[0.45, 0.30, 0.25])[0]
+            if abs_dx < 34.0:
+                return self._rng.choices(["grab", "usmash", "sideb"], weights=[0.40, 0.35, 0.25])[0]
+            return self._rng.choices(["fsmash", "sideb", "dash_atk"], weights=[0.40, 0.35, 0.25])[0]
+        if oos and abs_dx < 36.0:
+            return self._rng.choices(["grab", "usmash", "sideb", "dash_atk"], weights=[0.35, 0.35, 0.20, 0.10])[0]
+        if abs_dx < 48.0:
+            return self._rng.choices(["dash_atk", "sideb", "usmash", "grab"], weights=[0.35, 0.30, 0.20, 0.15])[0]
+        return self._rng.choices(["downb", "dash_atk", "sideb"], weights=[0.45, 0.35, 0.20])[0]
 
     def _step_punish(self, abs_dx: float, dir_to_opp: float) -> ControllerAction:
         mode = self._punish_mode
@@ -130,6 +130,12 @@ class PatientBot:
         if mode == "grab":
             if f == 0:
                 return self._act(BTN_GRAB, dir_to_opp, 0.0)
+            self._punish_mode = None
+            return self._act(0, 0.0, 0.0)
+
+        if mode == "sideb":
+            if f == 0:
+                return self._act(BTN_SPECIAL, dir_to_opp, 0.0)
             self._punish_mode = None
             return self._act(0, 0.0, 0.0)
 
@@ -143,7 +149,16 @@ class PatientBot:
             return self._act(0, 0.0, 0.0)
 
         if mode == "fsmash":
-            if abs_dx > 44.0 and f < 10:
+            if abs_dx > 44.0 and f < 6:
+                return self._act(0, dir_to_opp, 0.0)
+            if f <= 8:
+                self._punish_mode = None
+                return self._act(BTN_ATTACK, dir_to_opp, 0.0)
+            self._punish_mode = None
+            return self._act(0, 0.0, 0.0)
+
+        if mode == "dash_atk":
+            if abs_dx > 38.0 and f < 10:
                 return self._act(0, dir_to_opp, 0.0)
             if f <= 12:
                 self._punish_mode = None
@@ -151,18 +166,8 @@ class PatientBot:
             self._punish_mode = None
             return self._act(0, 0.0, 0.0)
 
-        if mode == "dash_atk":
-            if abs_dx > 36.0 and f < 14:
-                return self._act(0, dir_to_opp, 0.0)
-            if f <= 16:
-                self._punish_mode = None
-                return self._act(BTN_ATTACK, dir_to_opp, 0.0)
-            self._punish_mode = None
-            return self._act(0, 0.0, 0.0)
-
         if mode == "downb":
             if f == 0:
-                # Face opponent cleanly on frame 0 before pressing Down-B if needed, or direct Down-B.
                 return self._act(BTN_SPECIAL, dir_to_opp * 0.25, -1.0)
             self._punish_mode = None
             return self._act(0, 0.0, 0.0)
@@ -214,14 +219,14 @@ class PatientBot:
         if self._sh_dair_frames >= 0:
             return self._step_sh_dair(opp_side)
 
-        # Immediate punish on CLIFF_ATTACK recovery or shield on active CLIFF_ATTACK even while closing in.
+        # Immediate punish on CLIFF_ATTACK recovery or shield on active CLIFF_ATTACK if shield is healthy.
         if self_sid == GUARD_DAMAGE_STATUS_ID:
             self._shield_hold = max(self._shield_hold, 2)
             return self._act(BTN_GUARD, 0.0, 0.0)
         if self._opp_prev_sid == CLIFF_ATTACK_STATUS_ID and opp_sid != CLIFF_ATTACK_STATUS_ID and abs_dx < 72.0:
             return self._start_punish(self._choose_punish(abs_dx, ledge=True), abs_dx, dir_to_opp)
-        if opp_sid == CLIFF_ATTACK_STATUS_ID and abs_dx < 76.0:
-            self._shield_hold = 14
+        if opp_sid == CLIFF_ATTACK_STATUS_ID and abs_dx < 72.0 and float(sp.shield_hp) >= 16.0:
+            self._shield_hold = 10
             return self._act(BTN_GUARD, 0.0, 0.0)
 
         # Move cleanly into ledge-trap spacing zone first.
@@ -318,17 +323,12 @@ class PatientBot:
                 )
             return self._act(BTN_GUARD, 0.0, 0.0)
 
-        # 5. Immediate punish on exiting CLIFF_ATTACK (120), or smart smash punish on ALL smash statuses (45..53).
-        #    When opponent starts a smash right in front of us (|dx| < 52 on startup 45/48/51), shield to grab
-        #    free OoS punish; on charge/endlag (46/47/49/50/52/53) or mid-range (52..85), dash in to punish!
+        # 5. Immediate punish on exiting CLIFF_ATTACK (120) or ANY smash status (45..53) within |dx| < 95.
+        #    Prefer fast burst punishes (downb / dash_atk / sideb / usmash) rather than walking into F-Smash.
         if on_ground and prev_opp_sid == CLIFF_ATTACK_STATUS_ID and opp_sid != CLIFF_ATTACK_STATUS_ID and abs_dx < 72.0:
             self._shield_hold = 0
             return self._start_punish(self._choose_punish(abs_dx, ledge=True), abs_dx, dir_to_opp)
-        if on_ground and opp_sid in SMASH_STATUS_IDS and abs_dx < 85.0:
-            if opp_sid in (45, 48, 51) and abs_dx < 52.0:
-                self._shield_hold = 12
-                self._bait_frames = 0
-                return self._act(BTN_GUARD, 0.0, 0.0)
+        if on_ground and opp_sid in SMASH_STATUS_IDS and abs_dx < 95.0:
             return self._start_punish(self._choose_punish(abs_dx, oos=False), abs_dx, dir_to_opp)
 
         # 6. Active Ledge-Trap Mode whenever opponent is offstage or in CLIFF_WAIT (118).
@@ -337,11 +337,14 @@ class PatientBot:
             return self._step_ledge_trap(sp, op, bounds, abs_dx, dir_to_opp)
         self._sh_dair_frames = -1
 
-        # 6b. Anti-stall on Battlefield platforms: if opponent camps above us, jump up with Up-Air/attack.
-        if on_ground and (float(op.y) - float(sp.y)) > 18.0 and abs_dx < 38.0 and (self._frames - self._last_jump_frame) > 25:
+        # 6b. Anti-stall on Battlefield platforms: if opponent camps above us, jump & challenge.
+        if on_ground and (float(op.y) - float(sp.y)) > 16.0 and abs_dx < 52.0 and (self._frames - self._last_jump_frame) > 22:
             self._last_jump_frame = self._frames
             self._bait_frames = 0
-            return self._act(BTN_JUMP, dir_to_opp * 0.4, 0.0)
+            return self._act(BTN_JUMP, dir_to_opp * 0.65, 0.0)
+        if (not on_ground) and (float(op.y) - float(sp.y)) > -10.0 and abs_dx < 36.0 and (self._frames - self._last_jump_frame) <= 10:
+            self._wait_btn_release = True
+            return self._act(BTN_ATTACK, 0.0, 1.0)
 
         # 7. Shield when opponent dashes close (|dx| < 28) or triggers CLIFF_ATTACK (120).
         if on_ground and abs_dx < 28.0 and (opp_sid in DASH_STATUS_IDS or abs_dx < 20.0):
