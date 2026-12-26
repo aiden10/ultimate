@@ -424,18 +424,54 @@ def _save_human_replay(
 
 def run_eval(args) -> Dict[str, float]:
     torch.set_num_threads(1)
-    model, spec, _ckpt = load_bc_checkpoint(args.checkpoint, device=args.device)
-    agent = LiveUltimateAgent(
-        model, spec,
-        device=args.device,
-        temperature=float(args.temperature),
-        sample_buttons=bool(args.sample_buttons),
-        sample_main=bool(args.sample),
-        sample_cstick=bool(args.sample_cstick),
-        reaction_delay_frames=int(args.delay),
-        self_delay_frames=args.self_delay,
-        opp_delay_frames=args.opp_delay,
-    )
+    onnx_path = getattr(args, "onnx_path", None)
+    use_onnx = bool(onnx_path and Path(onnx_path).is_file())
+    self_delay = int(args.delay if args.self_delay is None else args.self_delay)
+    opp_delay = int(args.delay if args.opp_delay is None else args.opp_delay)
+    temp = float(args.temperature)
+
+    if use_onnx:
+        from .onnx_policy import OnnxStepPolicy
+
+        _ck = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        spec = EncodingSpec(_ck["encoding_spec"])
+        arch = _ck.get("arch", {}) or {}
+        mcfg = _ck.get("model_config", {}) or {}
+        include_plats = int(mcfg.get("cont_dim", 48)) >= 54
+        ort_pol = OnnxStepPolicy(
+            onnx_path,
+            num_layers=int(arch.get("num_layers", 2)),
+            hidden_dim=int(arch.get("hidden_dim", 384)),
+            intra_threads=1,
+            seed=int(args.seed_base),
+        )
+        ort_hx = ort_pol.init_hidden()
+        delay_q: Deque[GameState] = collections.deque()
+        opp_q: Deque[GameState] = collections.deque()
+        prev_btn = spec.btn_pad_idx
+        prev_main = spec.main_pad_idx
+        prev_cs = spec.cstick_pad_idx
+        agent = None
+        print(f"[eval] using ONNX Runtime: {onnx_path} (platforms={include_plats}, self={self_delay}f/opp={opp_delay}f)", flush=True)
+    else:
+        model, spec, _ckpt = load_bc_checkpoint(args.checkpoint, device=args.device)
+        agent = LiveUltimateAgent(
+            model, spec,
+            device=args.device,
+            temperature=temp,
+            sample_buttons=bool(args.sample_buttons),
+            sample_main=bool(args.sample),
+            sample_cstick=bool(args.sample_cstick),
+            reaction_delay_frames=int(args.delay),
+            self_delay_frames=args.self_delay,
+            opp_delay_frames=args.opp_delay,
+        )
+        ort_pol = None
+        ort_hx = None
+        delay_q = collections.deque()
+        opp_q = collections.deque()
+        prev_btn = prev_main = prev_cs = 0
+        include_plats = False
 
     n = int(args.matches)
     agent_port = int(getattr(args, "agent_port", 0))
@@ -475,15 +511,64 @@ def run_eval(args) -> Dict[str, float]:
     all_stats: List[Dict[str, float]] = []
 
     def _policy(st: GameState):
+        nonlocal ort_hx, prev_btn, prev_main, prev_cs
         mid = int(st.match_id)
         if mid not in match_t0:
             match_t0[mid] = time.monotonic()
         match_states_buf.setdefault(mid, []).append(st)
-        act = agent.step(st, self_port=agent_port)
-        if act is None:
+        if not use_onnx:
+            assert agent is not None
+            act = agent.step(st, self_port=agent_port)
+            if act is None:
+                return None
+            ctrl = Controller()
+            ctrl.set(agent_port, act)
+            return ctrl
+        assert ort_pol is not None
+        if int(st.match_state) != int(MatchState.IN_GAME):
+            ort_hx = ort_pol.init_hidden()
+            delay_q.clear()
+            opp_q.clear()
+            prev_btn = spec.btn_pad_idx
+            prev_main = spec.main_pad_idx
+            prev_cs = spec.cstick_pad_idx
             return None
+        if self_delay == opp_delay:
+            delay_q.append(st)
+            if len(delay_q) <= self_delay:
+                ctrl = Controller()
+                ctrl.set(agent_port, ControllerAction(mode=int(ControlMode.OVERRIDE)))
+                return ctrl
+            obs_state = delay_q.popleft()
+        else:
+            if self_delay == 0:
+                self_st = st
+            else:
+                delay_q.append(st)
+                self_st = delay_q[0] if len(delay_q) <= self_delay else delay_q.popleft()
+            if opp_delay == 0:
+                opp_st = st
+            else:
+                opp_q.append(st)
+                opp_st = opp_q[0] if len(opp_q) <= opp_delay else opp_q.popleft()
+            obs_state = make_split_obs_state(self_st, opp_st, agent_port)
+        enc = encode_live_frame(obs_state, agent_port, spec, include_platforms=include_plats)
+        b_idx, m_idx, c_idx, _, _, ort_hx = ort_pol.act_step_rl(
+            enc, prev_btn, prev_main, prev_cs, ort_hx,
+            temperature=temp,
+            sample_buttons=bool(args.sample_buttons),
+            sample_main=bool(args.sample),
+            sample_cstick=bool(args.sample_cstick),
+        )
+        prev_btn, prev_main, prev_cs = b_idx, m_idx, c_idx
+        sx, sy = spec.decode_main_stick(m_idx)
+        cx, cy = CSTICK_CLASS_TO_XY[c_idx]
         ctrl = Controller()
-        ctrl.set(agent_port, act)
+        ctrl.set(agent_port, ControllerAction(
+            mode=int(ControlMode.OVERRIDE),
+            buttons=spec.decode_button_combo(b_idx),
+            stick_x=sx, stick_y=sy, cstick_x=cx, cstick_y=cy,
+        ))
         return ctrl
 
     def _on_end(rec) -> None:
@@ -556,6 +641,7 @@ def run_eval(args) -> Dict[str, float]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--onnx-path", default=None, help="optional ONNX sidecar for smooth 60 FPS live inference")
     ap.add_argument("--fighter", default="ganon")
     ap.add_argument("--opponent", default="lucina")
     ap.add_argument("--cpu-level", type=int, default=5)
