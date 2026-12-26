@@ -6,7 +6,7 @@ At its current milestone (`pC5 u80`), the model achieves a **90% win rate** (1.6
 
 However, it has not been tested against characters with projectiles, and projectiles are not encoded in the feature vector.
 
-[Video of me ("at" playing against the latest checkpoint](recordings/phase5c_u80.mp4)
+[Video of me ("at") playing against the latest checkpoint](recordings/phase5c_u80.mp4)
 ---
 
 ## Architecture
