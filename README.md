@@ -1,6 +1,6 @@
 # Super Smash Bros. Ultimate Ganondorf AI
 
-A neural network agent trained to play Ganondorf in *Super Smash Bros. Ultimate* on Final Destination and Battlefield using level 9 CPU gameplay imitation, human replay fine-tuning, and Recurrent PPO self-play. 
+A neural network agent trained to play Ganondorf in *Super Smash Bros. Ultimate* on Final Destination and Battlefield using level 9 CPU gameplay imitation, human replay fine-tuning, and Recurrent PPO self-play. It has a 12 frame delay for reading the opponent's state (to mirror human reaction time) and a 0 frame delay for reading its own state. 
 
 At its current milestone (`pC5 u80`), the model achieves a **90% win rate** (1.60× damage ratio) against Level 9 Ganondorf CPUs, and **100% (10–0)** against 5 Level 7 opponents (Ganondorf, Captain Falcon, Lucina, Roy, Ike).
 
