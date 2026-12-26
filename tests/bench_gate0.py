@@ -38,7 +38,7 @@ def _worker_main(args) -> int:
     t0 = time.perf_counter()
     state = {"ig_started": 0, "measure_t0": None, "measured": 0, "done": False}
     try:
-        console = Console(worker_id=wid, read_timeout=float(args.read_timeout),
+        console = Console(worker_id=wid, ssbu_ai_root=AI_ROOT, read_timeout=float(args.read_timeout),
                           connect_timeout=float(args.connect_timeout))
         debug_match = build_debug_match(
             "fox", "mario", p1_type="cpu", p2_type="cpu", cpu=9,

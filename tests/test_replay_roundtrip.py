@@ -172,7 +172,7 @@ def main(argv=None) -> int:
                 stage="end", stock=3, time_minutes=7, items="off", hazards="off",
             )
             def _run_cap(wid: int, pol):
-                c = Console(worker_id=wid, worker_root=AI_ROOT / "data" / "workers" / f"w{wid}",
+                c = Console(worker_id=wid, ssbu_ai_root=AI_ROOT, worker_root=AI_ROOT / "data" / "workers" / f"w{wid}",
                             read_timeout=60.0, connect_timeout=180.0)
                 sts = []
                 try:
@@ -199,7 +199,7 @@ def main(argv=None) -> int:
                 stage=meta["stage_name"], stock=int(meta["rules"]["stocks"]),
                 time_minutes=int(meta["rules"]["time_minutes"]), items="off", hazards="off",
             )
-            c = Console(worker_id=92, worker_root=AI_ROOT / "data" / "workers" / "w92",
+            c = Console(worker_id=92, ssbu_ai_root=AI_ROOT, worker_root=AI_ROOT / "data" / "workers" / "w92",
                         read_timeout=60.0, connect_timeout=180.0)
             live_states = []
             pol = make_replay_policy(ep)

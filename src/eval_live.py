@@ -596,7 +596,7 @@ def run_eval(args) -> Dict[str, float]:
                 flush=True,
             )
 
-    console = Console(worker_id=int(args.worker_id), read_timeout=60.0, connect_timeout=180.0)
+    console = Console(worker_id=int(args.worker_id), ssbu_ai_root=AI_ROOT, read_timeout=60.0, connect_timeout=180.0)
     try:
         console.serve_matches(
             _policy,

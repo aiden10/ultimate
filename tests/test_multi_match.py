@@ -48,7 +48,7 @@ def main(argv=None) -> int:
         lines.append(dm)
         expected.append({"seed": seed, "stage": stage, "p2": p2})
 
-    console = Console(worker_id=0, read_timeout=60.0, connect_timeout=180.0,
+    console = Console(worker_id=0, ssbu_ai_root=AI_ROOT, read_timeout=60.0, connect_timeout=180.0,
                       worker_root=AI_ROOT / "data" / "workers" / "w0")
     seen_per_match = {}
     t0 = time.monotonic()

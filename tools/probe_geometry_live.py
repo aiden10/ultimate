@@ -24,7 +24,7 @@ from libultimate.controller import Controller, ControllerAction
 
 def _run(wid: int, p1: str, p2: str, stage: str, fn):
     root = AI_ROOT / "data" / "workers" / f"w{wid}"
-    c = Console(worker_id=wid, worker_root=root, read_timeout=60.0, connect_timeout=180.0)
+    c = Console(worker_id=wid, ssbu_ai_root=AI_ROOT, worker_root=root, read_timeout=60.0, connect_timeout=180.0)
     rows = []
     ig = -1
     try:

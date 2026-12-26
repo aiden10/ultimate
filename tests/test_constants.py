@@ -26,11 +26,16 @@ class ConstantsTest(unittest.TestCase):
         for name, bounds in LEGAL_STAGES.items():
             self.assertIn(name, STAGE_ID_MAP)
             self.assertEqual(bounds["stage_id"], STAGE_ID_MAP[name])
-        self.assertEqual(STAGE_ID_MAP["battle_field"], int(Stage.BATTLEFIELD))
-        self.assertEqual(STAGE_ID_MAP["end"], int(Stage.FINAL_DESTINATION))
-        self.assertEqual(STAGE_ID_MAP["animal_village"], int(Stage.SMASHVILLE))
-        self.assertEqual(STAGE_ID_MAP["poke_stadium2"], int(Stage.POKEMON_STADIUM_2))
-        self.assertEqual(STAGE_ID_MAP["battle_field_s"], int(Stage.SMALL_BATTLEFIELD))
+        self.assertEqual(Stage.BATTLEFIELD.value, "battle_field")
+        self.assertEqual(Stage.FINAL_DESTINATION.value, "end")
+        self.assertEqual(Stage.SMASHVILLE.value, "animal_village")
+        self.assertEqual(Stage.POKEMON_STADIUM_2.value, "poke_stadium2")
+        self.assertEqual(Stage.SMALL_BATTLEFIELD.value, "battle_field_s")
+        self.assertEqual(LEGAL_STAGES["battle_field"]["stage_id"], STAGE_ID_MAP[Stage.BATTLEFIELD])
+        self.assertEqual(LEGAL_STAGES["end"]["stage_id"], STAGE_ID_MAP[Stage.FINAL_DESTINATION])
+        self.assertEqual(LEGAL_STAGES["animal_village"]["stage_id"], STAGE_ID_MAP[Stage.SMASHVILLE])
+        self.assertEqual(LEGAL_STAGES["poke_stadium2"]["stage_id"], STAGE_ID_MAP[Stage.POKEMON_STADIUM_2])
+        self.assertEqual(LEGAL_STAGES["battle_field_s"]["stage_id"], STAGE_ID_MAP[Stage.SMALL_BATTLEFIELD])
 
     def test_stage_bounds_geometry(self):
         for name, b in LEGAL_STAGES.items():
@@ -70,7 +75,8 @@ class ConstantsTest(unittest.TestCase):
         self.assertEqual(resolve_stage("final_destination"), "end")
         self.assertEqual(resolve_stage("smashville"), "animal_village")
         self.assertEqual(resolve_stage("ps2"), "poke_stadium2")
-        self.assertEqual(resolve_stage(int(Stage.FINAL_DESTINATION)), "end")
+        self.assertEqual(resolve_stage(STAGE_ID_MAP[Stage.FINAL_DESTINATION]), "end")
+        self.assertEqual(resolve_stage(Stage.FINAL_DESTINATION), "end")
         self.assertEqual(resolve_stage(Stage.BATTLEFIELD), "battle_field")
         self.assertEqual(get_stage_bounds("fd")["stage_id"], 3)
 

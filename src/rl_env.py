@@ -809,6 +809,7 @@ def collect_episode_worker(
 
     console = Console(
         worker_id=int(match_spec.worker_id),
+        ssbu_ai_root=AI_ROOT,
         read_timeout=read_timeout,
         connect_timeout=connect_timeout,
         worker_root=AI_ROOT / "data" / "workers" / f"rl_w{match_spec.worker_id}",

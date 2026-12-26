@@ -145,6 +145,7 @@ def _run_one(task: Dict[str, Any]) -> Dict[str, Any]:
 
     console = Console(
         worker_id=int(task["worker_id"]),
+        ssbu_ai_root=AI_ROOT,
         read_timeout=60.0, connect_timeout=180.0,
         worker_root=AI_ROOT / "data" / "workers" / f"diag_w{task['worker_id']}",
     )

@@ -1,0 +1,3 @@
+[submodule "vendor/libultimate"]
+	path = vendor/libultimate
+	url = https://github.com/aiden10/libultimate.git

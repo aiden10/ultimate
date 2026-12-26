@@ -437,6 +437,7 @@ def _run_batch(task: Dict[str, Any]) -> List[Dict[str, Any]]:
     try:
         console = Console(
             worker_id=worker_id,
+            ssbu_ai_root=AI_ROOT,
             worker_root=worker_root,
             read_timeout=read_timeout,
             connect_timeout=connect_timeout,

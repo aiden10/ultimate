@@ -34,7 +34,7 @@ def _check_worker_log(log_path: Path) -> list[str]:
 
 def test_cstick_and_v2_fields() -> int:
     print("=== Test 1: IPC v2 fields + retreating C-stick aerial (ganon on FD) ===")
-    c = Console(worker_id=71, worker_root=AI_ROOT / "data" / "workers" / "w71",
+    c = Console(worker_id=71, ssbu_ai_root=AI_ROOT, worker_root=AI_ROOT / "data" / "workers" / "w71",
                 read_timeout=60.0, connect_timeout=180.0)
     ig_ord = -1
     records = []
@@ -115,7 +115,7 @@ def test_deterministic_replay_diag() -> int:
     )
 
     def run_once(wid: int, policy_fn):
-        c = Console(worker_id=wid, worker_root=AI_ROOT / "data" / "workers" / f"w{wid}",
+        c = Console(worker_id=wid, ssbu_ai_root=AI_ROOT, worker_root=AI_ROOT / "data" / "workers" / f"w{wid}",
                     read_timeout=60.0, connect_timeout=180.0)
         states = []
         try:

@@ -218,6 +218,7 @@ def _run_dagger_batch(task: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     console = Console(
         worker_id=worker_id,
+        ssbu_ai_root=AI_ROOT,
         worker_root=worker_root,
         read_timeout=float(task["read_timeout"]),
         connect_timeout=float(task["connect_timeout"]),
