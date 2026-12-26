@@ -1,0 +1,9 @@
+# Core runtime (live play, evaluation, and RL)
+numpy>=1.24
+torch>=2.0
+onnxruntime>=1.16
+PyYAML>=6.0
+
+# Export and offline training utilities
+onnx>=1.14
+scikit-learn>=1.3

@@ -9,12 +9,20 @@ native_bridge/*.pdb
 
 # Data & model artifacts
 data/
-checkpoints/
+checkpoints/*
+!checkpoints/phase_c5_lv9/
+checkpoints/phase_c5_lv9/*
+!checkpoints/phase_c5_lv9/rl_eval_upd0080.pt
+!checkpoints/phase_c5_lv9/rl_eval_upd0080.onnx
+!checkpoints/phase_c5_lv9/rl_eval_best.pt
+!checkpoints/phase_c5_lv9/rl_eval_best.onnx
 state/
 logs/
 *.npz
 *.pt
 *.pth
+!checkpoints/phase_c5_lv9/rl_eval_upd0080.pt
+!checkpoints/phase_c5_lv9/rl_eval_best.pt
 *.log
 *.tmp
 
