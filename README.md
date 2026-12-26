@@ -1,6 +1,6 @@
 # Super Smash Bros. Ultimate Ganondorf AI
 
-A neural network agent trained to play Ganondorf in *Super Smash Bros. Ultimate* on Final Destination and Battlefield using level 9 CPU gameplay imitation, human replay fine-tuning, and Recurrent PPO self-play—all trained on CPU. 
+A neural network agent trained to play Ganondorf in *Super Smash Bros. Ultimate* on Final Destination and Battlefield using level 9 CPU gameplay imitation, human replay fine-tuning, and Recurrent PPO self-play. 
 
 At its current milestone (`pC5 u80`), the model achieves a **90% win rate** (1.60× damage ratio) against Level 9 Ganondorf CPUs, and **100% (10–0)** against 5 Level 7 opponents (Ganondorf, Captain Falcon, Lucina, Roy, Ike).
 
@@ -102,7 +102,11 @@ python ssbu-recomp\fighter_sdk\tools\build_mod.py ..\ssbu-ai\native_bridge\bridg
 python ssbu-recomp\fighter_sdk\tools\build_mod.py ..\ssbu-ai\native_bridge\headless_patch.cpp ..\ssbu-ai\mods
 ```
 
-This compiles `bridge_mod.dll` (required IPC bridge) and `headless_patch.dll` (optional headless environment validation companion) directly into `ssbu-ai/mods/`. `bridge_mod.cpp` also needs to be built against the same OpenSmash-Ultimate toolchain (`fighter_sdk`).
+
+https://github.com/user-attachments/assets/86cea2be-df45-4633-a5ca-ab3e8436c1ec
+
+
+This compiles `bridge_mod.dll` (required IPC bridge) and `headless_patch.dll` into `ssbu-ai/mods/`.
 
 ### Install Python Dependencies
 
