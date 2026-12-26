@@ -6,7 +6,10 @@ At its current milestone (`pC5 u80`), the model achieves a **90% win rate** (1.6
 
 However, it has not been tested against characters with projectiles, and projectiles are not encoded in the feature vector.
 
-[Video of me ("at") playing against the latest checkpoint](recordings/phase5c_u80.mp4)
+https://github.com/user-attachments/assets/86cea2be-df45-4633-a5ca-ab3e8436c1ec
+
+*playing against me (at)*
+
 ---
 
 ## Architecture
@@ -102,10 +105,6 @@ The C++ source for the required DLLs lives in `native_bridge/`. Build them using
 python ssbu-recomp\fighter_sdk\tools\build_mod.py ..\ssbu-ai\native_bridge\bridge_mod.cpp ..\ssbu-ai\mods
 python ssbu-recomp\fighter_sdk\tools\build_mod.py ..\ssbu-ai\native_bridge\headless_patch.cpp ..\ssbu-ai\mods
 ```
-
-
-https://github.com/user-attachments/assets/86cea2be-df45-4633-a5ca-ab3e8436c1ec
-
 
 This compiles `bridge_mod.dll` (required IPC bridge) and `headless_patch.dll` into `ssbu-ai/mods/`.
 
