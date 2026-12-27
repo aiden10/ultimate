@@ -2,7 +2,7 @@
 
 A neural network agent trained to play Ganondorf in *Super Smash Bros. Ultimate* on Final Destination and Battlefield using level 9 CPU gameplay imitation, human replay fine-tuning, and Recurrent PPO self-play. It has a 12 frame delay for reading the opponent's state (to mirror human reaction time) and a 0 frame delay for reading its own state. 
 
-At its current milestone (`pC5 u80`), the model achieves a **90% win rate** (1.60× damage ratio) against Level 9 Ganondorf CPUs, and **100% (10–0)** against 5 Level 7 opponents (Ganondorf, Captain Falcon, Lucina, Roy, Ike).
+At its current milestone (`pC7 u80`), the model achieves a **95% win rate** (1.57× damage ratio) against Level 9 Ganondorf CPUs across unseen seeds (95% combined, 38–2), and **80% (16–4)** against 5 Level 9 opponents (including a **12–0** sweep vs. Lucina, Roy, and Ike).
 
 However, it has not been tested against characters with projectiles, and projectiles are not encoded in the feature vector.
 
@@ -95,7 +95,7 @@ Training runs multiple headless matches in parallel and PPO in PyTorch to update
 - **Python:** 3.10+.
 - **Emulator:** A working **OpenSmash-Ultimate** build (`build/ssbu.exe`, *Super Smash Bros. Ultimate* v13.0.5) located alongside this repo at `../OpenSmash-Ultimate/`.
 - **Native Bridge Mods:** `mods/bridge_mod.dll` (and `mods/headless_patch.dll` for headless runs)
-- **Model Files:** A matching checkpoint pair (`.pt` and `.onnx`) under `checkpoints/` (e.g., `checkpoints/phase_c5_lv9/rl_eval_upd0080.pt` and `.onnx`).
+- **Model Files:** A matching checkpoint pair (`.pt` and `.onnx`) under `checkpoints/` (e.g., `checkpoints/phase_c7_plat_ledge/rl_eval_upd0080.pt` and `.onnx`).
 
 ### Build the Native Bridge Mods
 
@@ -125,8 +125,8 @@ Matches run through `src/eval_live.py` using the exported `.onnx` model.
 ```bash
 # Final Destination
 python -m src.eval_live \
-  --checkpoint checkpoints/phase_c5_lv9/rl_eval_upd0080.pt \
-  --onnx-path checkpoints/phase_c5_lv9/rl_eval_upd0080.onnx \
+  --checkpoint checkpoints/phase_c7_plat_ledge/rl_eval_upd0080.pt \
+  --onnx-path checkpoints/phase_c7_plat_ledge/rl_eval_upd0080.onnx \
   --fighter ganon --opponent ganon --stage end \
   --human --agent-port 0 --self-delay 0 --opp-delay 12 --matches 3
 ```
@@ -139,8 +139,8 @@ python -m src.eval_live \
 
 ```bash
 python -m src.eval_live \
-  --checkpoint checkpoints/phase_c5_lv9/rl_eval_upd0080.pt \
-  --onnx-path checkpoints/phase_c5_lv9/rl_eval_upd0080.onnx \
+  --checkpoint checkpoints/phase_c7_plat_ledge/rl_eval_upd0080.pt \
+  --onnx-path checkpoints/phase_c7_plat_ledge/rl_eval_upd0080.onnx \
   --fighter ganon --opponent ganon --cpu-level 9 --stage battle_field \
   --windowed --agent-port 0 --self-delay 0 --opp-delay 12 --matches 3
 ```
