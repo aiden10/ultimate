@@ -1,14 +1,12 @@
-"""Scripted active ledge-trap / whiff-punish Ganondorf opponent (``patient_bot v2``).
+"""Scripted active ledge-trap / whiff-punish / platform-camp Ganondorf opponent (``patient_bot v3``).
 
-Upgrades over v1 to punish live-play exploits directly during RL and stress-testing:
-  * Active Ledge-Trap Mode: moves to ledge-trap spacing (~22-34 units inside the edge,
-    facing offstage) when the opponent is offstage or in ``CLIFF_WAIT (118)``, alternating
-    between holding shield for ``CLIFF_ATTACK (120)`` -> immediate F-Smash/Grab/Up-Smash
-    punish and pre-emptive short-hop Dair timing above the ledge after >12 hang frames.
-  * Startup-Triggered Whiff Punish: triggers dash-in F-Smash / Wizard's Foot (Down-B) /
-    Dash Attack whenever the opponent enters ANY smash status (45..53) within |dx| < 85.
-  * Standing-Still Bait Mode: periodically holds completely still (WAIT) at mid-range
-    (|dx| ~ 55..85) for 60-120 frames, immediately punishing any empty smash thrown.
+Upgrades over v2:
+  * Battlefield Platform-Camp Mode: on stages with platforms (Battlefield), actively climbs
+    onto a side or top platform from match start (0%, 3-3), holds position there while
+    switching between left/right/top platforms every ~4-6 seconds (or when knocked off),
+    and shields/punishes lazy underneath approaches and missed aerials.
+  * On Final Destination (no platforms), preserves ``patient_bot v2`` spacing, anti-smash
+    baiting, and active ledge-trapping unchanged.
 """
 from __future__ import annotations
 
@@ -57,6 +55,11 @@ class PatientBot:
         # Standing-still bait state
         self._bait_frames = 0
         self._bait_cooldown = 0
+        # Battlefield platform-camp state (v3)
+        self._camp_plat_name: Optional[str] = None
+        self._camp_switch_frame = 0
+        self._camp_hold_frames = 0
+        self._camp_drop_frames = 0
 
     def reset(self, seed: Optional[int] = None) -> None:
         if seed is not None:
@@ -253,6 +256,122 @@ class PatientBot:
         self._shield_hold = max(self._shield_hold, 8)
         return self._act(BTN_GUARD, opp_side * 0.25 if int(sp.facing) != int(opp_side) else 0.0, 0.0)
 
+    def _pick_camp_platform(self, plats: Any, exclude: Optional[str] = None) -> dict:
+        choices = [pl for pl in plats if pl.get("name") != exclude] if exclude else list(plats)
+        if not choices:
+            choices = list(plats)
+        chosen = self._rng.choice(choices)
+        self._camp_plat_name = str(chosen.get("name", ""))
+        self._camp_switch_frame = self._frames
+        self._camp_hold_frames = self._rng.randint(240, 360)  # 4-6 seconds @ 60 FPS
+        return chosen
+
+    def _current_platform(self, sp: Any, plats: Any) -> Optional[dict]:
+        if not bool(sp.on_ground):
+            return None
+        sx, sy = float(sp.x), float(sp.y)
+        for pl in plats:
+            if (
+                abs(sy - float(pl["y"])) <= 3.0
+                and (float(pl["x_left"]) - 2.0) <= sx <= (float(pl["x_right"]) + 2.0)
+            ):
+                return pl
+        return None
+
+    def _step_platform_camp(
+        self,
+        sp: Any,
+        op: Any,
+        plats: Any,
+        abs_dx: float,
+        dir_to_opp: float,
+    ) -> ControllerAction:
+        sx, sy = float(sp.x), float(sp.y)
+        ox, oy = float(op.x), float(op.y)
+        on_ground = bool(sp.on_ground)
+        opp_sid = int(op.status_id)
+
+        # Finish an active drop-through pulse if descending off a higher platform.
+        if self._camp_drop_frames > 0:
+            self._camp_drop_frames -= 1
+            return self._act(0, 0.0, -1.0)
+
+        target_plat = next((pl for pl in plats if pl.get("name") == self._camp_plat_name), None)
+        if target_plat is None:
+            target_plat = self._pick_camp_platform(plats)
+
+        cur_plat = self._current_platform(sp, plats)
+        on_target = (cur_plat is not None and cur_plat.get("name") == target_plat.get("name"))
+
+        # Switch between left / right / top platforms every ~4-6 seconds once holding a platform.
+        if on_target and (self._frames - self._camp_switch_frame) >= self._camp_hold_frames:
+            target_plat = self._pick_camp_platform(plats, exclude=str(target_plat.get("name", "")))
+            on_target = False
+
+        # Hold position on target platform & punish lazy underneath approaches / missed aerials.
+        if on_target:
+            cx = 0.5 * (float(target_plat["x_left"]) + float(target_plat["x_right"]))
+            # Shield incoming aerials from below/beside or close contested approaches.
+            if float(sp.shield_hp) >= 14.0 and (
+                (opp_sid == 54 and abs_dx < 48.0 and abs(oy - sy) < 34.0)
+                or (abs_dx < 26.0 and abs(oy - sy) < 18.0 and (opp_sid in DASH_STATUS_IDS or abs_dx < 20.0))
+            ):
+                self._shield_hold = 10
+                return self._act(BTN_GUARD, 0.0, 0.0)
+            # If opponent whiffs directly on the same platform, start an immediate punish.
+            if opp_sid in SMASH_STATUS_IDS and abs_dx < 68.0 and abs(oy - sy) < 16.0:
+                return self._start_punish(self._choose_punish(abs_dx, oos=False), abs_dx, dir_to_opp)
+            # Gently stay centered on the platform, facing the opponent when calm.
+            err_cx = cx - sx
+            if abs(err_cx) > 7.0:
+                return self._act(0, 0.35 if err_cx > 0.0 else -0.35, 0.0)
+            if int(sp.facing) != int(dir_to_opp) and abs_dx > 8.0:
+                return self._act(0, dir_to_opp * 0.15, 0.0)
+            return self._act(0, 0.0, 0.0)
+
+        # Navigate to target platform (waypoint floor -> closer side plat -> top plat).
+        nav_plat = target_plat
+        if target_plat.get("name") == "top" and on_ground and sy < 12.0:
+            side_plats = [pl for pl in plats if pl.get("name") in ("left", "right")]
+            if side_plats:
+                nav_plat = min(
+                    side_plats,
+                    key=lambda pl: abs(0.5 * (float(pl["x_left"]) + float(pl["x_right"])) - sx),
+                )
+
+        nav_left = float(nav_plat["x_left"])
+        nav_right = float(nav_plat["x_right"])
+        nav_x = 0.5 * (nav_left + nav_right)
+        nav_y = float(nav_plat["y"])
+        err_x = nav_x - sx
+        move_dir = 1.0 if err_x >= 0.0 else -1.0
+
+        # Grounded on a different platform: drop through if higher, or run off toward target if level.
+        if cur_plat is not None:
+            if float(cur_plat["y"]) > nav_y + 8.0:
+                self._camp_drop_frames = 5
+                return self._act(0, 0.0, -1.0)
+            return self._act(0, move_dir * 0.85, 0.0)
+
+        # Grounded on main stage floor: run under platform and jump up.
+        if on_ground:
+            if abs(err_x) <= 28.0 and (self._frames - self._last_jump_frame) > 12:
+                self._last_jump_frame = self._frames
+                return self._act(BTN_JUMP, move_dir * (0.45 if abs(err_x) > 8.0 else 0.15), 0.0)
+            return self._act(0, move_dir * 0.90, 0.0)
+
+        # Airborne: steer cleanly over nav_plat, double-jump if falling short, never hold down.
+        if sy < nav_y + 2.0 and float(sp.vy) < 0.15 and int(sp.jumps_left) > 0 and (self._frames - self._last_jump_frame) > 10:
+            self._last_jump_frame = self._frames
+            return self._act(BTN_JUMP, move_dir * (0.60 if abs(err_x) > 5.0 else 0.15), 0.0)
+        if sy > nav_y + 2.0 and (nav_left + 3.0) <= sx <= (nav_right - 3.0):
+            return self._act(0, 0.0, 0.0)
+        if abs(err_x) > 10.0:
+            return self._act(0, move_dir * 0.75, 0.0)
+        if abs(err_x) > 3.0:
+            return self._act(0, move_dir * 0.35, 0.0)
+        return self._act(0, 0.0, 0.0)
+
     def step(self, state: Any, self_port: int) -> ControllerAction:
         self._frames += 1
         opp_port = 1 - int(self_port)
@@ -290,12 +409,14 @@ class PatientBot:
             self._shield_hold = 0
             self._sh_dair_frames = -1
             self._bait_frames = 0
+            self._camp_drop_frames = 0
             return self._ledge_option(sp)
         if offstage:
             self._punish_mode = None
             self._shield_hold = 0
             self._sh_dair_frames = -1
             self._bait_frames = 0
+            self._camp_drop_frames = 0
             return self._recover(sp, bounds)
 
         # 2. Release single-frame button pulse cleanly if needed.
@@ -342,6 +463,12 @@ class PatientBot:
         if on_ground and (opp_offstage or opp_sid == CLIFF_WAIT_STATUS_ID or opp_sid == CLIFF_ATTACK_STATUS_ID):
             self._bait_frames = 0
             return self._step_ledge_trap(sp, op, bounds, abs_dx, dir_to_opp)
+
+        # 6a. Battlefield Platform-Camp Mode (v3): climb onto and hold left/right/top platforms.
+        plats = bounds.get("platforms") or ()
+        if plats:
+            self._bait_frames = 0
+            return self._step_platform_camp(sp, op, plats, abs_dx, dir_to_opp)
 
         # 6b. Anti-stall on Battlefield platforms: if opponent camps above us, jump & challenge.
         if on_ground and (float(op.y) - float(sp.y)) > 16.0 and abs_dx < 52.0 and (self._frames - self._last_jump_frame) > 22:

@@ -528,11 +528,15 @@ def _build_rollout_specs(
             else:
                 lv = curr.cpu_level
             t_min = int(args.time_minutes)
+        if opp_type == "patient" and "battle_field" in stages and "end" in stages:
+            spec_stage = "battle_field" if rng.random() < 0.75 else "end"
+        else:
+            spec_stage = rng.choice(stages)
         specs.append(MatchSpec(
             worker_id=int(args.worker_base_id) + i,
             fighter=args.fighter,
             opponent=opp_name,
-            stage=rng.choice(stages),
+            stage=spec_stage,
             opponent_type=opp_type,
             opponent_ckpt=opp_ckpt,
             cpu_level=lv,
@@ -628,6 +632,10 @@ def train_rl(args) -> None:
     actor_opt = torch.optim.AdamW(trainable_actor_params, lr=float(args.actor_lr))
     critic_opt = torch.optim.AdamW(ac.critic.parameters(), lr=float(args.critic_lr))
 
+    stall_sec = float(getattr(args, "rew_stall_sec", 0.0))
+    stall_pen_arg = getattr(args, "rew_stall_pen", None)
+    anti_stall_after = int(round(stall_sec * 60.0)) if stall_sec > 0.0 else int(args.anti_stall_after_frames)
+    anti_stall_pen = float(stall_pen_arg) if stall_pen_arg is not None else float(args.rew_anti_stall)
     reward_cfg = RewardConfig(
         damage_dealt=float(args.rew_dmg_dealt),
         damage_dealt_cap=float(args.rew_dmg_cap),
@@ -651,9 +659,13 @@ def train_rl(args) -> None:
         cliff_atk_penalty=float(getattr(args, "rew_cliff_atk", 0.0)),
         cliff_atk_penalty_2=float(getattr(args, "rew_cliff_atk_2", 0.0)),
         cliff_atk_penalty_cap=float(getattr(args, "rew_cliff_atk_cap", 0.0)),
+        ledge_repeat_penalty=float(getattr(args, "rew_ledge_repeat", 0.0)),
+        ledge_repeat_penalty_2=float(getattr(args, "rew_ledge_repeat_2", 0.0)),
+        ledge_repeat_penalty_cap=float(getattr(args, "rew_ledge_repeat_cap", 0.0)),
+        plat_approach_coef=float(getattr(args, "rew_plat_approach", 0.0)),
         recovery_bonus=0.0,
-        anti_stall_penalty_per_frame=float(args.rew_anti_stall),
-        anti_stall_after_frames=int(args.anti_stall_after_frames),
+        anti_stall_penalty_per_frame=anti_stall_pen,
+        anti_stall_after_frames=anti_stall_after,
     )
 
     ckpt_dir = Path(args.ckpt_dir)
@@ -1403,6 +1415,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="streak-2 penalty on consecutive CLIFF_ATTACK")
     ap.add_argument("--rew-cliff-atk-cap", type=float, default=0.0,
                     help="streak>=3 penalty on consecutive CLIFF_ATTACK")
+    ap.add_argument("--rew-ledge-repeat", type=float, default=0.0,
+                    help="2nd-in-a-row penalty for exiting CLIFF_WAIT with the same option")
+    ap.add_argument("--rew-ledge-repeat-2", type=float, default=0.0,
+                    help="3rd-in-a-row penalty for exiting CLIFF_WAIT with the same option")
+    ap.add_argument("--rew-ledge-repeat-cap", type=float, default=0.0,
+                    help="4th+-in-a-row penalty for exiting CLIFF_WAIT with the same option")
+    ap.add_argument("--rew-plat-approach", type=float, default=0.0,
+                    help="potential-based vertical approach reward when opp is grounded on a BF platform")
+    ap.add_argument("--rew-stall-sec", type=float, default=0.0,
+                    help="optional no-damage anti-stall delay in seconds (overrides --anti-stall-after-frames)")
+    ap.add_argument("--rew-stall-pen", type=float, default=None,
+                    help="optional no-damage anti-stall penalty/frame (overrides --rew-anti-stall)")
     ap.add_argument("--rew-anti-stall", type=float, default=-0.0002)
     ap.add_argument("--anti-stall-after-frames", type=int, default=300)
     ap.add_argument("--seed", type=int, default=42)

@@ -77,9 +77,16 @@ class RewardConfig:
     cliff_atk_penalty: float = 0.0
     cliff_atk_penalty_2: float = 0.0
     cliff_atk_penalty_cap: float = 0.0
+    ledge_repeat_penalty: float = 0.0
+    ledge_repeat_penalty_2: float = 0.0
+    ledge_repeat_penalty_cap: float = 0.0
+    plat_approach_coef: float = 0.0
+    plat_approach_min_dy: float = 10.0
+    plat_approach_clip: float = 6.0
     recovery_bonus: float = 0.0  # KEEP 0.0! Positive values cause ledge-farming reward hacking.
     anti_stall_penalty_per_frame: float = -0.0002
     anti_stall_after_frames: int = 300
+    anti_stall_require_onstage: bool = True
     bottom_bz_margin: float = 15.0  # treat y <= bottom_blast + margin as bottom-blastzone death
 
     def __post_init__(self) -> None:
@@ -138,6 +145,10 @@ class RewardTracker:
         self.whiff_smash_count = 0
         self.max_whiff_streak = 0
         self._consec_cliff_atk = 0
+        self._last_ledge_exit_class: Optional[str] = None
+        self._ledge_repeat_streak = 0
+        self._plat_chase_active = False
+        self._prev_plat_dist = 0.0
         self.cliff_wait_exits = 0
         self.cliff_climb_exits = 0
         self.cliff_attack_exits = 0
@@ -206,17 +217,25 @@ class RewardTracker:
             int(sp.status_id) == GUARD_DAMAGE_STATUS_ID
             and self._prev_self_status != GUARD_DAMAGE_STATUS_ID
         )
+        offstage = compute_is_offstage(sp, int(state.stage_id))
+        opp_offstage = compute_is_offstage(op, int(state.stage_id))
+        both_onstage = (not offstage) and (not opp_offstage)
         if any_dmg or entering_guard_dmg:
             self._frames_since_dmg = 0
-        elif not (bool(sp.invulnerable) or bool(op.invulnerable)):
+        elif (
+            (not (bool(sp.invulnerable) or bool(op.invulnerable)))
+            and (both_onstage or not bool(self.cfg.anti_stall_require_onstage))
+        ):
             self._frames_since_dmg += 1
             if self._frames_since_dmg > self.cfg.anti_stall_after_frames:
                 r += self.cfg.anti_stall_penalty_per_frame
 
         # Stock changes
+        stock_changed = False
         if int(op.stocks) < self._prev_opp_stk:
             r += self.cfg.stock_taken * (self._prev_opp_stk - int(op.stocks))
             self._frames_since_dmg = 0
+            stock_changed = True
         if int(sp.stocks) < self._prev_self_stk:
             lost = self._prev_self_stk - int(sp.stocks)
             r += self.cfg.stock_lost * lost
@@ -230,9 +249,44 @@ class RewardTracker:
                 self.sds += 1
             self._last_dmg_taken_age = 10**9
             self._frames_since_dmg = 0
+            stock_changed = True
+
+        # Potential-based vertical platform-chase shaping (Battlefield platforms only).
+        # Activates when opponent is grounded on a platform > plat_approach_min_dy above self,
+        # and stays active across the entire opp_on_plat episode so vertical oscillation telescopes to 0.
+        plat_coef = float(self.cfg.plat_approach_coef)
+        if plat_coef != 0.0:
+            plats = bounds.get("platforms") or ()
+            opp_on_plat = False
+            if bool(op.on_ground) and plats and (not opp_offstage):
+                ox, oy = float(op.x), float(op.y)
+                for pl in plats:
+                    if (
+                        abs(oy - float(pl["y"])) <= 3.0
+                        and (float(pl["x_left"]) - 2.0) <= ox <= (float(pl["x_right"]) + 2.0)
+                    ):
+                        opp_on_plat = True
+                        break
+            if stock_changed or (not opp_on_plat):
+                self._plat_chase_active = False
+                self._prev_plat_dist = 0.0
+            else:
+                floor_y = float(bounds.get("floor_y", bounds.get("stage_y", 0.0)))
+                eff_self_y = max(floor_y, float(sp.y))
+                cur_dist = max(0.0, float(op.y) - eff_self_y)
+                if not self._plat_chase_active:
+                    if (float(op.y) - float(sp.y)) > float(self.cfg.plat_approach_min_dy):
+                        self._plat_chase_active = True
+                        self._prev_plat_dist = cur_dist
+                else:
+                    clip_v = abs(float(self.cfg.plat_approach_clip))
+                    delta = self._prev_plat_dist - cur_dist
+                    if clip_v > 0.0:
+                        delta = max(-clip_v, min(clip_v, delta))
+                    r += plat_coef * delta
+                    self._prev_plat_dist = cur_dist
 
         # Surgical offstage-only air-dodge penalty (no penalty onstage!).
-        offstage = compute_is_offstage(sp, int(state.stage_id))
         if int(sp.status_id) == ESCAPE_AIR_STATUS_ID and self._prev_self_status != ESCAPE_AIR_STATUS_ID:
             if offstage:
                 r += self.cfg.offstage_ad_penalty
@@ -246,16 +300,19 @@ class RewardTracker:
                 self.guard_blocks += 1
 
         # Full ledge exit tracking (CLIFF_WAIT=118 -> 119 climb / 120 attack / 121 roll / 122-123 jump / other drop)
-        # + escalating CLIFF_ATTACK penalty.
+        # + escalating CLIFF_ATTACK penalty + general consecutive-same-ledge-option penalty.
         cur_sid = int(sp.status_id)
         if self._prev_self_status == CLIFF_WAIT_STATUS_ID and cur_sid != CLIFF_WAIT_STATUS_ID:
             self.cliff_wait_exits += 1
+            exit_cls: Optional[str] = None
             if cur_sid == 119:
                 self.cliff_climb_exits += 1
                 self._consec_cliff_atk = 0
+                exit_cls = "climb"
             elif cur_sid == CLIFF_ATTACK_STATUS_ID:
                 self.cliff_attack_exits += 1
                 self._consec_cliff_atk += 1
+                exit_cls = "attack"
                 ca1 = float(self.cfg.cliff_atk_penalty)
                 if ca1 != 0.0:
                     ca2 = float(self.cfg.cliff_atk_penalty_2) if float(self.cfg.cliff_atk_penalty_2) != 0.0 else ca1
@@ -269,11 +326,30 @@ class RewardTracker:
             elif cur_sid == 121:
                 self.cliff_roll_exits += 1
                 self._consec_cliff_atk = 0
+                exit_cls = "roll"
             elif cur_sid in (122, 123):
                 self.cliff_jump_exits += 1
                 self._consec_cliff_atk = 0
+                exit_cls = "jump"
             else:
                 self.cliff_drop_exits += 1
+
+            if exit_cls is not None:
+                if exit_cls == self._last_ledge_exit_class:
+                    self._ledge_repeat_streak += 1
+                    lr1 = float(self.cfg.ledge_repeat_penalty)
+                    if lr1 != 0.0:
+                        lr2 = float(self.cfg.ledge_repeat_penalty_2) if float(self.cfg.ledge_repeat_penalty_2) != 0.0 else lr1
+                        lrcap = float(self.cfg.ledge_repeat_penalty_cap) if float(self.cfg.ledge_repeat_penalty_cap) != 0.0 else lr2
+                        if self._ledge_repeat_streak == 1:
+                            r += lr1
+                        elif self._ledge_repeat_streak == 2:
+                            r += lr2
+                        else:
+                            r += lrcap
+                else:
+                    self._last_ledge_exit_class = exit_cls
+                    self._ledge_repeat_streak = 0
 
         # Escalating whiffed-smash tracking & penalty.
         cur_opp_shd = float(op.shield_hp)
